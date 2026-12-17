@@ -138,10 +138,8 @@ impl super::ISClient {
                 o.insert(k.into(), json!(t));
             }
         }
-        for k in ["doNotOverlap"] {
-            if let Some(Value::Bool(b)) = o.get(k).cloned() {
-                o.insert(k.into(), json!(b.to_string()));
-            }
+        if let Some(Value::Bool(b)) = o.get("doNotOverlap").cloned() {
+            o.insert("doNotOverlap".into(), json!(b.to_string()));
         }
         let run_as = o
             .get("runAsUser")

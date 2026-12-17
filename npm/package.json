@@ -1,7 +1,7 @@
 {
   "name": "@wm-mcp-server/cli",
   "version": "2.15.0",
-  "description": "MCP server for webMethods Integration Server — 402 tools: IS development and administration replacing Designer, plus IBM webMethods Hybrid Integration (SaaS) tenants",
+  "description": "MCP server for webMethods Integration Server — 355 IS tools (493 with a SaaS tenant): IS development and administration replacing Designer, plus IBM webMethods Hybrid Integration (SaaS) tenants",
   "license": "MIT",
   "repository": {
     "type": "git",
