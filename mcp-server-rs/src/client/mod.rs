@@ -6,6 +6,7 @@
 mod adapters;
 mod alerts;
 mod auditing;
+pub(crate) mod config_vars;
 mod enterprise_gw;
 pub(crate) mod flow_check;
 mod flow_debug;
@@ -18,13 +19,16 @@ mod jar_installer;
 mod jdbc_pools;
 mod jdbc_services;
 pub use jdbc_services::SqlField;
+pub(crate) mod java_services;
 mod jms;
 mod jndi;
 mod jwt;
+pub(crate) mod locks;
 mod marketplace;
 mod monitoring;
 mod mqtt;
 mod namespace;
+pub(crate) mod node_props;
 mod oauth;
 mod packages;
 mod packages_ext;
@@ -37,7 +41,7 @@ mod scheduler;
 mod security;
 mod services;
 mod sftp;
-mod streaming;
+pub(crate) mod streaming;
 mod test_suites;
 mod testing;
 pub use test_suites::{SuiteCreateOptions, SuiteMode, TestCaseSpec};
@@ -66,6 +70,8 @@ use serde_json::{Value, json};
 pub struct ISClient {
     base_url: String,
     client: Client,
+    /// The account the calls are made with (scheduled tasks run as it by default).
+    username: String,
 }
 
 impl ISClient {
@@ -91,6 +97,7 @@ impl ISClient {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
+            username: username.to_string(),
         }
     }
 

@@ -99,6 +99,11 @@ const WRONG_KEYS: &[(&str, &str)] = &[
     ("validate_in", "validate-in"),
     ("validate_out", "validate-out"),
     ("failure_message", "failure-message"),
+    // MAPSET: IS reads `globalVariables` (camelCase) and silently ignores the
+    // lowercase spelling, leaving `%GLOBAL_VAR%` unsubstituted (2026-10-08).
+    ("globalvariables", "globalVariables"),
+    ("global-variables", "globalVariables"),
+    ("global_variables", "globalVariables"),
 ];
 
 /// Walk a flow tree and collect everything IS would drop or misread.

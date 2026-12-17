@@ -34,16 +34,35 @@ Set `WM_CONFIG=/path/to/config.json`:
 }
 ```
 
-## Tools Reference (345 tools)
+### SaaS tenants (IBM webMethods Hybrid Integration)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `WM_SAAS_URL` | - | Tenant URL (`https://<tenant>.<region>.int.ipaas.automation.ibm.com`) |
+| `WM_SAAS_API_KEY` | - | API key, sent as `X-INSTANCE-API-KEY` |
+| `WM_SAAS_API_KEY_FILE` | - | File with the bare key, or `WM_SAAS_API_KEY=` / `WM_SAAS_URL=` lines |
+| `WM_SAAS_TIMEOUT` | `60` | HTTP timeout (seconds) |
+| `WM_SAAS_NAME` | `saas` | Tenant name used by the `tenant` parameter |
+
+In a `WM_CONFIG` file: `"saas": {"emea-dev": {"url": "https://...", "api_key_file": "/home/me/.wm-mcp/saas.env", }}, "default_saas": "emea-dev"`.
+
+## Tools Reference (493 tools with a SaaS tenant, 355 without)
 
 ### Server & Instances (3)
 `list_instances`, `is_status`, `is_shutdown`
 
-### Packages & Namespace (21)
-`package_list`, `package_create`, `package_reload`, `package_enable`, `package_disable`, `package_delete`, `package_info`, `package_dependencies`, `package_jar_list`, `package_settings`, `package_compile`, `package_add_depend`, `package_del_depend`, `package_add_startup_service`, `package_remove_startup_service`, `package_jar_delete`, `node_list`, `node_get`, `node_delete`, `folder_create`, `install_jars`
+### Packages & Namespace (22)
+`package_list`, `package_create`, `package_reload`, `package_enable`, `package_disable`, `package_delete`, `package_info`, `package_dependencies`, `package_jar_list`, `package_settings`, `package_compile`, `package_add_depend`, `package_del_depend`, `package_add_startup_service`, `package_remove_startup_service`, `package_jar_delete`, `node_list`, `node_get`, `node_delete`, `node_unlock`, `folder_create`, `install_jars`
 
 ### Flow Services (5)
 `flow_service_create`, `put_node`, `service_invoke`, `document_type_create`, `mapset_value`
+
+`put_node` keeps the stored properties of an existing service that the payload does not restate (putNode would reset auditoption to Never), applies `stateless` / `caching` / `retry_*` / `allowedHTTPMethods` through `serviceInfoSet` (putNode ignores them), and reads large definitions from `node_data_file` (one node or an ordered array; stdio, or HTTP with `WM_ALLOW_LOCAL_FILES=true`).
+
+### Java Services (2)
+`java_service_create`, `java_service_get`
+
+`java_service_create` creates or updates a Java service: method body (or `body_file`), imports, the folder's shared code, inputs/outputs in a short form (`{name, type: string|object|record|document, dim, fields, ref}`), then compiles with javac through `wm.server.ns:putSource`. IS keeps one Java class per folder: imports and shared code are folder-wide, imports are only added, and a sibling that does not compile breaks the whole folder. A javac failure comes back as an error with the diagnostics and the previous source is put back. `put_node` also creates Java services (svc_type `java`, `svc_subtype` defaulted: without it every compile of the folder fails).
 
 ### FSL Generation (3)
 `dsl_validate`, `fsl_deploy`, `fsl_extract`
@@ -61,6 +80,8 @@ Authors and runs Unit Test Framework suites (ex-WmTestSuite) through the `WmUnit
 
 ### Namespace Dependencies (6)
 `ns_dep_get_dependents`, `ns_dep_get_references`, `ns_dep_get_unresolved`, `ns_dep_search`, `ns_dep_refactor_preview`, `ns_dep_refactor`
+
+`ns_dep_get_dependents` answers `safe_to_delete` for a node or a whole folder (only users outside it count); `ns_dep_get_unresolved` scans a package, folder or node for references to missing nodes and undefined global variables (each reported once, where it lives; IS's false positives on `%var%` substitutions sorted out; `summary` mode); `ns_dep_refactor` renames or moves a node and rewrites every reference to it (INVOKE targets, signature document references, typed map paths), then verifies.
 
 ### Flat File Schemas (4)
 `flatfile_schema_save`, `flatfile_dictionary_create`, `flatfile_schema_get`, `flatfile_schema_delete`
@@ -83,8 +104,8 @@ Authors and runs Unit Test Framework suites (ex-WmTestSuite) through the `WmUnit
 ### Adapter Notifications (3)
 `adapter_notification_list`, `adapter_notification_create_polling`, `adapter_notification_create_listener_based`
 
-### Streaming / Kafka (14)
-`streaming_connection_list`, `streaming_connection_create`, `streaming_connection_enable`, `streaming_connection_disable`, `streaming_connection_delete`, `streaming_connection_test`, `streaming_provider_list`, `streaming_event_source_list`, `streaming_event_source_create`, `streaming_event_source_delete`, `streaming_trigger_list`, `streaming_trigger_enable`, `streaming_trigger_disable`, `streaming_trigger_suspend`
+### Streaming / Kafka (18)
+`streaming_connection_list`, `streaming_connection_create`, `streaming_connection_enable`, `streaming_connection_disable`, `streaming_connection_delete`, `streaming_connection_test`, `streaming_provider_list`, `streaming_event_source_list`, `streaming_event_source_create`, `streaming_event_source_delete`, `streaming_trigger_list`, `streaming_trigger_create`, `streaming_trigger_update`, `streaming_trigger_delete`, `streaming_trigger_enable`, `streaming_trigger_disable`, `streaming_trigger_suspend`, `streaming_send_events`
 
 ### JNDI Providers (6)
 `jndi_alias_list`, `jndi_alias_get`, `jndi_alias_set`, `jndi_alias_delete`, `jndi_test_lookup`, `jndi_template_list`
@@ -110,8 +131,8 @@ Authors and runs Unit Test Framework suites (ex-WmTestSuite) through the `WmUnit
 ### JDBC Connection Pools (8)
 `jdbc_pool_list`, `jdbc_pool_add`, `jdbc_pool_update`, `jdbc_pool_delete`, `jdbc_pool_test`, `jdbc_pool_restart`, `jdbc_driver_list`, `jdbc_function_list`
 
-### Global Variables (5)
-`global_var_list`, `global_var_get`, `global_var_add`, `global_var_edit`, `global_var_remove`
+### Global Variables & Configuration Variables (6)
+`global_var_list`, `global_var_get`, `global_var_add`, `global_var_edit`, `global_var_remove`, `config_variables_get`
 
 ### Server Monitoring & Admin (15)
 `server_health`, `server_stats`, `server_settings`, `server_extended_settings`, `server_service_stats`, `server_thread_dump`, `server_session_list`, `server_license_info`, `server_log`, `server_circuit_breaker_stats`, `server_thread_interrupt`, `server_thread_kill`, `server_session_kill`, `server_ssl_cache_clear`, `ip_access_change_type`
@@ -119,8 +140,8 @@ Authors and runs Unit Test Framework suites (ex-WmTestSuite) through the `WmUnit
 ### Remote Servers (4)
 `remote_server_list`, `remote_server_add`, `remote_server_delete`, `remote_server_test`
 
-### Auditing (5)
-`audit_logger_list`, `audit_logger_get`, `audit_logger_update`, `audit_logger_enable`, `audit_logger_disable`
+### Auditing (7)
+`audit_logger_list`, `audit_logger_get`, `audit_logger_update`, `audit_logger_enable`, `audit_logger_disable`, `service_audit_get`, `service_audit_set`
 
 ### OAuth (9)
 `oauth_settings_get`, `oauth_settings_update`, `oauth_client_list`, `oauth_client_register`, `oauth_client_delete`, `oauth_scope_list`, `oauth_scope_add`, `oauth_scope_remove`, `oauth_token_list`
@@ -178,6 +199,21 @@ Authors and runs Unit Test Framework suites (ex-WmTestSuite) through the `WmUnit
 
 ### WebSocket (4)
 `websocket_sessions_by_port`, `websocket_close_session`, `websocket_endpoint_create`, `websocket_broadcast`
+
+### IBM webMethods Hybrid Integration -- SaaS (135, listed only when a tenant is configured)
+- **Tenant & identity**: `saas_status`, `saas_api_call`, `saas_user_me`
+- **Projects & lifecycle**: `saas_project_assets`, `saas_project_create`, `saas_project_delete`, `saas_project_deploy`, `saas_project_deployment_list`, `saas_project_export`, `saas_project_get`, `saas_project_import`, `saas_project_list`, `saas_project_migrate_repo`, `saas_project_publish`, `saas_project_revoke`, `saas_project_share`, `saas_project_sync`, `saas_project_transfer`, `saas_project_update`, `saas_project_version_create`
+- **Flows (flow services & deploy-anywhere flows)**: `saas_flow_compare_with_is`, `saas_flow_create`, `saas_flow_create_from_fsl`, `saas_flow_delete`, `saas_flow_execute`, `saas_flow_export`, `saas_flow_fsl_get`, `saas_flow_import`, `saas_flow_invoke`, `saas_flow_list`, `saas_flow_logs_download`, `saas_flow_migrate_from_is`, `saas_flow_restart`, `saas_flow_signature`, `saas_fsl_validate`
+- **Workflows, webhooks, triggers**: `saas_trigger_delete`, `saas_trigger_list`, `saas_webhook_list`, `saas_webhook_regenerate`, `saas_webhook_set_auth`, `saas_workflow_create`, `saas_workflow_delete`, `saas_workflow_execution_logs`, `saas_workflow_execution_payload`, `saas_workflow_export`, `saas_workflow_get`, `saas_workflow_import`, `saas_workflow_list`, `saas_workflow_restart`, `saas_workflow_retry_settings`, `saas_workflow_run`, `saas_workflow_run_status`, `saas_workflow_set_enabled`
+- **Monitoring & alert rules**: `saas_alert_rule_delete`, `saas_alert_rule_list`, `saas_alert_rule_set`, `saas_alert_rule_set_enabled`, `saas_audit_logs_download`, `saas_monitor_execution_log`, `saas_monitor_logs_download`, `saas_monitor_summary`
+- **Configuration (parameters, variables, vault, schedules, reference data, certificates, packages)**: `saas_certificate_delete`, `saas_certificate_list`, `saas_package_add`, `saas_package_delete`, `saas_package_list`, `saas_package_update`, `saas_param_delete`, `saas_param_list`, `saas_param_set`, `saas_project_config_export`, `saas_project_config_import`, `saas_project_variable_delete`, `saas_project_variable_list`, `saas_project_variable_set`, `saas_project_variable_sync`, `saas_refdata_delete`, `saas_refdata_list`, `saas_refdata_set`, `saas_schedule_control`, `saas_schedule_delete`, `saas_schedule_list`, `saas_schedule_set`, `saas_vault_delete`, `saas_vault_list`, `saas_vault_set`, `saas_vault_sync`
+- **Connections & accounts**: `saas_account_config_update`, `saas_account_delete`, `saas_account_list`, `saas_connection_delete`, `saas_connection_get`, `saas_connection_list`, `saas_connection_set`, `saas_connector_account_list`
+- **APIs & events**: `saas_listener_list`, `saas_rest_api_invoke`, `saas_rest_api_list`, `saas_rest_api_swagger`
+- **Client applications, ingresses, deploy-anywhere services (public bulk API; served once the tenant backend is deployed)**: `saas_client_application_credentials`, `saas_client_application_delete`, `saas_client_application_list`, `saas_client_application_set`, `saas_dada_service_list`, `saas_ingress_delete`, `saas_ingress_list`, `saas_ingress_set`
+- **Git accounts**: `saas_git_account_create`, `saas_git_account_delete`, `saas_git_account_list`, `saas_git_account_update`, `saas_git_account_validate`
+- **Hybrid control plane: runtimes, configuration, security stores**: `saas_runtime_config_get`, `saas_runtime_config_list`, `saas_runtime_config_set`, `saas_runtime_config_sync`, `saas_runtime_deregister`, `saas_runtime_disable`, `saas_runtime_enable`, `saas_runtime_get`, `saas_runtime_jms_state`, `saas_runtime_list`, `saas_runtime_manifest_download`, `saas_runtime_manifest_upload`, `saas_runtime_pair`, `saas_runtime_ping`, `saas_runtime_register`, `saas_runtime_replica_delete`, `saas_runtime_store_create`, `saas_runtime_store_delete`, `saas_runtime_store_entry`, `saas_runtime_store_entry_delete`, `saas_runtime_store_list`, `saas_runtime_store_set_default`, `saas_runtime_store_upload`, `saas_runtime_update`, `saas_runtime_variables_get`, `saas_runtime_variables_set`
+
+Tenant configuration: `WM_SAAS_URL`, `WM_SAAS_API_KEY` / `WM_SAAS_API_KEY_FILE`, `WM_SAAS_TIMEOUT`, `WM_SAAS_NAME`, or a `"saas"` section in the `WM_CONFIG` file. The server uses the API key (IBM SaaS Console > instance > API Keys) and nothing else: the public REST APIs, the control plane and the tenant's API-key edge routes. Deploy-anywhere flows are created, executed, compared with the source Integration Server and read back as FSL with the key alone. What the tenant offers only to its web console (creating classic flow services, REST API definitions, listeners, messaging, runtime restart) is not a tool, and the public ingress / client-application / sync routes wait for the tenant backend; `SAAS_API_GAP.md` at the repository root documents all of it for IBM. Reference: resource `wm://docs/saas-reference`.
 
 ## Prompts Reference (9 interactive wizards)
 

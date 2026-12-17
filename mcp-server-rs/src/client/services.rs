@@ -22,7 +22,17 @@ impl super::ISClient {
     /// 3. When `verify` is set, the node is read back as XML (the only
     ///    encoding that carries the step tree) and the step counts per type
     ///    are compared with what was sent; a deficit is an error.
-    pub async fn put_node(&self, node_data: &Value, verify: bool) -> Result<Value, String> {
+    /// 4. When `preserve` is set and the service already exists, every stored
+    ///    property the payload does not carry (stateless, caching, retry,
+    ///    auditoption/auditsettings, allowedHTTPMethods, comment ...) is copied
+    ///    from its `node.ndf` (see [`super::node_props`]): `putNode` would
+    ///    otherwise reset each absent key to its default, audit included.
+    pub async fn put_node(
+        &self,
+        node_data: &Value,
+        verify: bool,
+        preserve: bool,
+    ) -> Result<Value, String> {
         let ns_name = node_data
             .get("node_nsName")
             .and_then(Value::as_str)
@@ -48,20 +58,38 @@ impl super::ISClient {
             }
         }
 
+        if node_type == "service" {
+            let (_, errors) = super::node_props::runtime_property_changes(node_data, &json!({}));
+            if !errors.is_empty() {
+                return Err(format!(
+                    "unreadable service properties (nothing written): {}",
+                    errors.join("; ")
+                ));
+            }
+        }
+
         let existing = self.node_get_json(ns_name).await?;
+        // Under watt.server.ns.lockingMode=full, creating or putNode-ing a
+        // node locks it for the caller and nothing unlocks it: remember the
+        // state to give back what this write took.
+        let lock_before = if existing.get("node").is_none_or(Value::is_null) {
+            None
+        } else {
+            self.node_lock_status(ns_name).await.ok()
+        };
         let created_shell = if existing.get("node").is_none_or(Value::is_null) {
             if node_type == "service" {
                 let svc_type = node_data
                     .get("svc_type")
                     .and_then(Value::as_str)
                     .unwrap_or("flow");
-                if svc_type != "flow" {
+                if svc_type != "flow" && svc_type != "java" {
                     return Err(format!(
-                        "{ns_name} does not exist and put_node can only create flow services \
+                        "{ns_name} does not exist and put_node can only create flow and java services \
                          (svc_type \"{svc_type}\" requested); create the node another way first"
                     ));
                 }
-                self.service_create(pkg, ns_name)
+                self.service_add(pkg, ns_name, svc_type)
                     .await
                     .map_err(|e| format!("cannot create the service shell {ns_name}: {e}"))?;
             } else {
@@ -74,33 +102,138 @@ impl super::ISClient {
             false
         };
 
-        let r = self
-            .client
-            .post(self.url("/invoke/wm.server.ns/putNode"))
-            .json(node_data)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        super::read_checked(r).await?;
-
-        let mut result = json!({
-            "status": if created_shell { "created" } else { "updated" },
-            "node": ns_name,
-            "package": pkg,
-        });
-        if verify {
-            let report = self.verify_node(node_data, ns_name).await?;
-            let ok = report.get("status").and_then(Value::as_str) == Some("ok");
-            result["verification"] = report;
-            if !ok {
+        // putNode replaces the whole flow: a payload without `flow` would
+        // store an EMPTY flow, and the step-count verification (0 sent, 0
+        // stored) would not notice. An explicit empty flow is still allowed.
+        if !created_shell
+            && node_type == "service"
+            && node_data.get("flow").is_none_or(Value::is_null)
+        {
+            let stored_type = existing
+                .pointer("/node/svc_type")
+                .and_then(Value::as_str)
+                .or_else(|| node_data.get("svc_type").and_then(Value::as_str))
+                .unwrap_or("flow");
+            if stored_type == "flow" {
+                // getNode's JSON renders the steps as a string ("[INVOKE, MAP]").
+                let steps = match existing.pointer("/node/flow/nodes") {
+                    Some(Value::Array(a)) => a.len(),
+                    Some(Value::String(s)) => s
+                        .trim()
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .split(',')
+                        .filter(|x| !x.trim().is_empty())
+                        .count(),
+                    _ => 0,
+                };
                 return Err(format!(
-                    "{ns_name} was written but the stored node differs from what was sent \
-                     (steps or fields dropped by IS): {}",
-                    serde_json::to_string(&result["verification"]).unwrap_or_default()
+                    "{ns_name} is an existing flow service ({steps} top-level step(s)) and node_data has no \
+                     `flow`: putNode would ERASE its logic. Send the complete node (node_get, then change \
+                     what you need), or use the dedicated tool for a property (service_audit_set for audit). \
+                     To empty the flow on purpose, send \"flow\": {{\"type\": \"ROOT\", \"nodes\": []}}."
                 ));
             }
         }
-        Ok(result)
+
+        // An existing service keeps what the caller did not restate.
+        let mut payload = node_data.clone();
+        // A Java service stored without svc_subtype makes every later compile
+        // of its folder fail (NodeUtil.composite: NPE on "subStr"); serviceAdd
+        // does not write it, so default it here.
+        let is_java = node_type == "service"
+            && (payload.get("svc_type").and_then(Value::as_str) == Some("java")
+                || existing.pointer("/node/svc_type").and_then(Value::as_str) == Some("java"));
+        if is_java && let Some(o) = payload.as_object_mut() {
+            o.entry("svc_type").or_insert(json!("java"));
+            o.entry("svc_subtype").or_insert(json!("default"));
+            o.entry("svc_sigtype").or_insert(json!("java 3.5"));
+        }
+        let mut preserved: Vec<String> = Vec::new();
+        let mut preserve_warning: Option<String> = None;
+        if preserve && !created_shell && node_type == "service" {
+            match self.node_export_ndf(ns_name).await {
+                Ok(stored) => {
+                    preserved = super::node_props::merge_missing_properties(&mut payload, &stored)
+                }
+                Err(e) => {
+                    preserve_warning = Some(format!(
+                        "could not read the stored properties ({e}); properties absent from \
+                         node_data were reset to their IS defaults (stateless=yes, caching=no, \
+                         auditoption=0 ...)"
+                    ))
+                }
+            }
+        }
+
+        let outcome: Result<Value, String> = async {
+            let r = self
+                .client
+                .post(self.url("/invoke/wm.server.ns/putNode"))
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            super::read_checked(r).await?;
+
+            let mut result = json!({
+                "status": if created_shell { "created" } else { "updated" },
+                "node": ns_name,
+                "package": pkg,
+            });
+            if !preserved.is_empty() {
+                result["preserved_properties"] = json!(preserved);
+            }
+            if is_java {
+                result["note"] = json!(
+                    "putNode writes the signature and properties of a Java service, not its code: \
+                 java_service_create sets the body / imports / shared code and compiles"
+                );
+            }
+            if let Some(w) = preserve_warning {
+                result["warning"] = json!(w);
+            }
+            // putNode never applies stateless / caching / retry / allowedHTTPMethods
+            // (NSService.setValues does not read them): write them separately.
+            if node_type == "service" {
+                match self.apply_runtime_properties(ns_name, node_data).await {
+                    Ok(Some(report)) => result["runtime_properties"] = report,
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "{ns_name} was written but its runtime properties were not: {e}"
+                        ));
+                    }
+                }
+            }
+            if verify {
+                let report = self.verify_node(&payload, ns_name).await?;
+                let ok = report.get("status").and_then(Value::as_str) == Some("ok");
+                result["verification"] = report;
+                if !ok {
+                    return Err(format!(
+                        "{ns_name} was written but the stored node differs from what was sent \
+                     (steps or fields dropped by IS): {}",
+                        serde_json::to_string(&result["verification"]).unwrap_or_default()
+                    ));
+                }
+            }
+            Ok(result)
+        }
+        .await;
+        let lock = self.release_lock_taken(ns_name, lock_before).await;
+        match outcome {
+            Ok(mut result) => {
+                if let Some(o) = result.as_object_mut() {
+                    o.extend(lock);
+                }
+                Ok(result)
+            }
+            Err(e) => match lock.get("lock_warning").and_then(Value::as_str) {
+                Some(w) => Err(format!("{e} ({w})")),
+                None => Err(e),
+            },
+        }
     }
 
     /// Read the node back and compare it with the payload that was sent:
@@ -138,6 +271,17 @@ impl super::ISClient {
     }
 
     pub async fn service_create(&self, package: &str, service_path: &str) -> Result<Value, String> {
+        self.service_add(package, service_path, "flow").await
+    }
+
+    /// `wm.server.services:serviceAdd` with a service type (flow / java):
+    /// an empty service, without svc_subtype nor signature.
+    pub(crate) async fn service_add(
+        &self,
+        package: &str,
+        service_path: &str,
+        svc_type: &str,
+    ) -> Result<Value, String> {
         let (interface_part, service_name) = if let Some(pos) = service_path.rfind(':') {
             (&service_path[..pos], &service_path[pos + 1..])
         } else {
@@ -147,7 +291,7 @@ impl super::ISClient {
         let mut payload: HashMap<&str, &str> = HashMap::new();
         payload.insert("service", service_name);
         payload.insert("package", package);
-        payload.insert("serviceType", "flow");
+        payload.insert("serviceType", svc_type);
         if !interface_part.is_empty() {
             payload.insert("interface", interface_part);
         }

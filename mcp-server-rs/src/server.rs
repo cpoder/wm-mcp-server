@@ -5,6 +5,7 @@ use crate::client::{
     junit_markdown, junit_summary, normalize_mock_scope, strip_junit_properties,
 };
 use crate::params::*;
+use crate::saas::SaasClient;
 use rmcp::{
     RoleServer, ServerHandler, handler::server::router::tool::ToolRouter,
     handler::server::tool::ToolCallContext, handler::server::wrapper::Parameters, model::*,
@@ -15,7 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-fn mcp_err(msg: String) -> ErrorData {
+pub(crate) fn mcp_err(msg: String) -> ErrorData {
     ErrorData {
         code: ErrorCode::INTERNAL_ERROR,
         message: Cow::Owned(msg),
@@ -23,11 +24,11 @@ fn mcp_err(msg: String) -> ErrorData {
     }
 }
 
-fn text_result(s: &str) -> Result<CallToolResult, ErrorData> {
+pub(crate) fn text_result(s: &str) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::success(vec![Content::text(s)]))
 }
 
-fn json_result(v: &Value) -> Result<CallToolResult, ErrorData> {
+pub(crate) fn json_result(v: &Value) -> Result<CallToolResult, ErrorData> {
     text_result(&serde_json::to_string_pretty(v).unwrap_or_default())
 }
 
@@ -36,7 +37,7 @@ fn json_result(v: &Value) -> Result<CallToolResult, ErrorData> {
 /// opposed to a JSON-RPC protocol error). The payload is a JSON object
 /// (`{"error": ...}`), or the message itself when it already is JSON (the
 /// structured IS error produced by `service_invoke`).
-fn error_result(msg: &str) -> Result<CallToolResult, ErrorData> {
+pub(crate) fn error_result(msg: &str) -> Result<CallToolResult, ErrorData> {
     let trimmed = msg.trim();
     let body = if trimmed.starts_with('{') && serde_json::from_str::<Value>(trimmed).is_ok() {
         trimmed.to_string()
@@ -46,11 +47,11 @@ fn error_result(msg: &str) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::error(vec![Content::text(body)]))
 }
 
-fn parse_json(s: &str) -> Result<Value, String> {
+pub(crate) fn parse_json(s: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| format!("Invalid JSON: {e}"))
 }
 
-fn parse_optional_json(s: &Option<String>) -> Result<Option<Value>, String> {
+pub(crate) fn parse_optional_json(s: &Option<String>) -> Result<Option<Value>, String> {
     match s {
         None => Ok(None),
         Some(s) if s.is_empty() || s == "{}" => Ok(None),
@@ -66,12 +67,73 @@ fn parse_optional_json(s: &Option<String>) -> Result<Option<Value>, String> {
 pub struct WmServer {
     clients: HashMap<String, Arc<ISClient>>,
     default_instance: String,
+    /// IBM webMethods Hybrid Integration tenants (saas_* tools). Empty = the
+    /// saas_* tools are not advertised.
+    pub(crate) saas: HashMap<String, Arc<SaasClient>>,
+    pub(crate) default_saas: Option<String>,
     tool_router: ToolRouter<WmServer>,
     scopes: Vec<String>,
+    /// Whether tools may read local files named in their arguments
+    /// (put_node node_data_file). On for stdio (the client already runs on
+    /// this machine), off for HTTP unless WM_ALLOW_LOCAL_FILES=true: a
+    /// remote client must not make the server read its files.
+    local_files: bool,
 }
 
 impl WmServer {
-    fn get_client(&self, instance: &Option<String>) -> Result<&ISClient, ErrorData> {
+    /// IS tools + SaaS tools: two `#[tool_router]` blocks merged.
+    fn all_tools_router() -> ToolRouter<WmServer> {
+        Self::tool_router()
+            + Self::runtime_tool_router()
+            + Self::saas_tool_router()
+            + Self::saas_mgmt_tool_router()
+            + Self::saas_exec_tool_router()
+    }
+
+    /// Read a JSON document from a local file named in a tool argument (for
+    /// payloads too big to travel through the conversation). Refused unless
+    /// local files are allowed for this transport.
+    pub(crate) fn read_local_json(&self, path: &str) -> Result<Value, String> {
+        let text = self.read_local_text(path)?;
+        serde_json::from_str(&text).map_err(|e| format!("{} is not valid JSON: {e}", path.trim()))
+    }
+
+    /// Read a local text file named in a tool argument (same rules as
+    /// [`Self::read_local_json`]): Java source for java_service_create.
+    pub(crate) fn read_local_text(&self, path: &str) -> Result<String, String> {
+        const MAX_BYTES: u64 = 16 * 1024 * 1024;
+        if !self.local_files {
+            return Err(
+                "reading local files is disabled on this server (HTTP transport): send \
+                        the content inline instead, or start it with WM_ALLOW_LOCAL_FILES=true"
+                    .into(),
+            );
+        }
+        let p = std::path::Path::new(path.trim());
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("cannot resolve the relative path {path}: {e}"))?
+                .join(p)
+        };
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|e| format!("cannot read {}: {e}", resolved.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{} is not a file", resolved.display()));
+        }
+        if meta.len() > MAX_BYTES {
+            return Err(format!(
+                "{} is {} bytes; the limit is {MAX_BYTES}",
+                resolved.display(),
+                meta.len()
+            ));
+        }
+        std::fs::read_to_string(&resolved)
+            .map_err(|e| format!("cannot read {}: {e}", resolved.display()))
+    }
+
+    pub(crate) fn get_client(&self, instance: &Option<String>) -> Result<&ISClient, ErrorData> {
         let name = instance.as_deref().unwrap_or(&self.default_instance);
         self.clients.get(name).map(|c| c.as_ref()).ok_or_else(|| {
             let available: Vec<&str> = self.clients.keys().map(|s| s.as_str()).collect();
@@ -92,7 +154,7 @@ impl WmServer {
     /// [`crate::scopes`] run against the real tool set instead of a hand-kept
     /// list; the generated `tool_router()` is private to this module.
     pub(crate) fn registered_tool_names() -> Vec<String> {
-        Self::tool_router()
+        Self::all_tools_router()
             .list_all()
             .into_iter()
             .map(|t| t.name.to_string())
@@ -106,9 +168,29 @@ impl WmServer {
         Self {
             clients,
             default_instance,
-            tool_router: Self::tool_router(),
+            saas: HashMap::new(),
+            default_saas: None,
+            tool_router: Self::all_tools_router(),
             scopes: Vec::new(),
+            local_files: false,
         }
+    }
+
+    /// Allow tools to read local files named in their arguments.
+    pub fn with_local_files(mut self, allowed: bool) -> Self {
+        self.local_files = allowed;
+        self
+    }
+
+    /// Register the SaaS tenants the saas_* tools talk to.
+    pub fn with_saas(
+        mut self,
+        saas: HashMap<String, Arc<SaasClient>>,
+        default_saas: Option<String>,
+    ) -> Self {
+        self.saas = saas;
+        self.default_saas = default_saas;
+        self
     }
 
     pub fn with_scopes(mut self, scopes: Vec<String>) -> Self {
@@ -119,7 +201,7 @@ impl WmServer {
     // ── Instance Management ────────────────────────────────────────────
 
     #[tool(
-        description = "List all configured Integration Server instances.\n\nReturns instance names and which one is the default. Use an instance name in the 'instance' parameter of any other tool to target a specific server."
+        description = "List all configured Integration Server instances, and the IBM webMethods Hybrid Integration (SaaS) tenants if any.\n\nReturns instance names and which one is the default. Use an instance name in the 'instance' parameter of any other tool to target a specific server, and a tenant name in the 'tenant' parameter of the saas_* tools."
     )]
     async fn list_instances(&self) -> Result<CallToolResult, ErrorData> {
         let instances: Vec<Value> = self
@@ -132,7 +214,25 @@ impl WmServer {
                 })
             })
             .collect();
-        json_result(&json!({ "instances": instances }))
+        let mut out = json!({ "instances": instances });
+        if !self.saas.is_empty() {
+            let mut names: Vec<&String> = self.saas.keys().collect();
+            names.sort();
+            let tenants: Vec<Value> = names
+                .into_iter()
+                .map(|name| {
+                    let c = &self.saas[name];
+                    json!({
+                        "name": name,
+                        "url": c.base_url(),
+                        "default": Some(name) == self.default_saas.as_ref(),
+                        "problem": c.problem(),
+                    })
+                })
+                .collect();
+            out["saas_tenants"] = json!(tenants);
+        }
+        json_result(&out)
     }
 
     // ── Server Status ──────────────────────────────────────────────────
@@ -181,7 +281,7 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Create and activate a new package.\n\nA package alone holds nothing: right after creating it, create its single root namespace folder with folder_create -- the package name in lowercase (package \"PetstoreAPI\" -> folder \"petstoreapi\"). Every other folder of that package goes UNDER that root (\"petstoreapi.api\", \"petstoreapi.adapter\"). Never create a bare functional folder such as \"api\" or \"services\" at the top level: the IS namespace is shared by all packages, so those names collide across packages."
+        description = "Create and activate a new package, then read its state back (`state`: enabled, loadok, loaderr). An existing package answers `status: \"exists\"` with its state and is left untouched.\n\nA package alone holds nothing: right after creating it, create its single root namespace folder with folder_create -- the package name in lowercase (package \"PetstoreAPI\" -> folder \"petstoreapi\"). Every other folder of that package goes UNDER that root (\"petstoreapi.api\", \"petstoreapi.adapter\"). Never create a bare functional folder such as \"api\" or \"services\" at the top level: the IS namespace is shared by all packages, so those names collide across packages."
     )]
     async fn package_create(
         &self,
@@ -191,7 +291,9 @@ impl WmServer {
         json_result(&c.package_create(&p.package_name).await.map_err(mcp_err)?)
     }
 
-    #[tool(description = "Reload a package to pick up changes.")]
+    #[tool(
+        description = "Reload a package to pick up changes, then read its state back. A disabled package stays disabled (IS still answers \"reloaded\"): package_enable. `warning` when nodes failed to load (server_log tells why). An unknown package is an error."
+    )]
     async fn package_reload(
         &self,
         Parameters(p): Parameters<PackageNameParam>,
@@ -200,7 +302,9 @@ impl WmServer {
         json_result(&c.package_reload(&p.package_name).await.map_err(mcp_err)?)
     }
 
-    #[tool(description = "Enable a package.")]
+    #[tool(
+        description = "Enable a package and check IS reports it enabled (`state`: enabled, loadok, loaderr; `warning` when nodes failed to load). An unknown package is an error (IS itself answers HTTP 200)."
+    )]
     async fn package_enable(
         &self,
         Parameters(p): Parameters<PackageNameParam>,
@@ -209,7 +313,9 @@ impl WmServer {
         json_result(&c.package_enable(&p.package_name).await.map_err(mcp_err)?)
     }
 
-    #[tool(description = "Disable a package.")]
+    #[tool(
+        description = "Disable a package and check IS reports it disabled. An unknown package is an error (IS itself answers HTTP 200)."
+    )]
     async fn package_disable(
         &self,
         Parameters(p): Parameters<PackageNameParam>,
@@ -220,7 +326,9 @@ impl WmServer {
 
     // ── Namespace Browsing ─────────────────────────────────────────────
 
-    #[tool(description = "List services, folders, and document types in a package or folder.")]
+    #[tool(
+        description = "List services, folders, and document types in a package or folder. Each entry carries LOCK_STATUS: 2 = not locked, 3 = locked by you (the MCP account), 4 = locked by another user, 5 = locked by the system."
+    )]
     async fn node_list(
         &self,
         Parameters(p): Parameters<NodeListParam>,
@@ -234,25 +342,69 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Get the full definition of a node (service, document type, adapter service, connection): signature, flow step tree, fields, lock status. The answer is decoded from IS's XML encoding, so a flow service's flow.nodes is the real nested step tree (the JSON encoding IS uses elsewhere flattens it into the string \"[INVOKE]\"). A missing node answers node: null (HTTP 200) -- use that as the existence check. Read a working node first and copy its shapes when unsure about a put_node payload."
+        description = "Get the full definition of a node (service, document type, adapter service, connection): signature, flow step tree, fields, lock status. The answer is decoded from IS's XML encoding, so a flow service's flow.nodes is the real nested step tree (the JSON encoding IS uses elsewhere flattens it into the string \"[INVOKE]\"). A missing node answers node: null (HTTP 200) -- use that as the existence check. Read a working node first and copy its shapes when unsure about a put_node payload.\n\nFor a service, `stored_properties` adds what getNode does not show, read from the stored node.ndf: stateless, caching, cache_ttl, prefetch, retry_max/retry_interval, allowedHTTPMethods, svcInvkURLAlias, check_internal_acls, and the audit summary (enable / log_on / e2e_traced) -- the read-back proof after put_node or service_audit_set."
     )]
     async fn node_get(
         &self,
         Parameters(p): Parameters<NodeNameParam>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.get_client(&p.instance)?;
-        json_result(&c.node_get(&p.name).await.map_err(mcp_err)?)
+        let mut v = c.node_get(&p.name).await.map_err(mcp_err)?;
+        // getNode omits stateless / caching / retry / allowedHTTPMethods...:
+        // add them (and the audit summary) from the stored node.ndf.
+        if v.pointer("/node/node_type").and_then(Value::as_str) == Some("service") {
+            v["stored_properties"] = match c.node_export_ndf(&p.name).await {
+                Ok(ndf) => crate::client::node_props::stored_properties_view(&ndf),
+                Err(e) => json!({"error": format!("exportNode failed: {e}")}),
+            };
+        }
+        json_result(&v)
     }
 
-    #[tool(description = "Delete a node (service, folder, document type).")]
+    #[tool(
+        description = "Delete a node (service, folder, document type). Run ns_dep_get_dependents on it first (it accepts a folder): delete only when `safe_to_delete` is true, otherwise the services listed in `external_dependents` break."
+    )]
     async fn node_delete(
         &self,
-        Parameters(p): Parameters<NodeNameParam>,
+        Parameters(p): Parameters<NodeDeleteParam>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.get_client(&p.instance)?;
-        match c.node_delete(&p.name).await {
+        let package = p
+            .package
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match c.node_delete(p.name.trim(), package).await {
             Ok(v) => json_result(&v),
             Err(e) => error_result(&format!("Delete failed: {e}")),
+        }
+    }
+
+    #[tool(
+        description = "Release namespace locks you hold. Under watt.server.ns.lockingMode=full (the MSR default) IS locks every node its creator or writer touches and never releases it, so Designer users with another account find them \"locked by another user\". put_node, folder_create, ns_dep_refactor and streaming_trigger_create give back the locks they take; other creation tools (adapter services, generated document types, flow_service_create...) do not, so finish a build with node_unlock on your package root folder. Also for locks left by earlier versions. `folder` releases everything you hold under it (recursive), `names` specific nodes, `dry_run` only lists. Other users' locks are reported, never forced. LOCK_STATUS (node_list): 2 not locked, 3 locked by you, 4 by another user, 5 by the system."
+    )]
+    async fn node_unlock(
+        &self,
+        Parameters(p): Parameters<NodeUnlockParam>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let c = self.get_client(&p.instance)?;
+        let names = p.names.unwrap_or_default();
+        let folder = p.folder.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if names.is_empty() && folder.is_none() {
+            return error_result("give `names` and/or `folder`");
+        }
+        match c
+            .node_unlock_report(&names, folder, p.dry_run.unwrap_or(false))
+            .await
+        {
+            Ok(v) => {
+                if v.get("failed").is_some() {
+                    error_result(&serde_json::to_string_pretty(&v).unwrap_or_default())
+                } else {
+                    json_result(&v)
+                }
+            }
+            Err(e) => error_result(&format!("Failed: {e}")),
         }
     }
 
@@ -291,20 +443,65 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Create or update a namespace node (flow service, document type, etc.) via the IS putNode API.\n\nThis is THE core API for creating flow services with full logic, signatures, and flow steps.\nIt also works for updating document types with field definitions.\n\nWhat happens around the raw call (each is the fix for a silent failure seen on IS 12.1):\n1. The flow tree is validated first: a step type the flow compiler does not know (REPEAT, TRY, CATCH, IF ...) or a key it does not read (label-expressions, repeat-interval ...) is refused with the correct spelling, because IS would drop the step and its whole subtree without any error. Retry loop = {\"type\":\"RETRY\",\"count\":\"3\",\"backoff\":\"5\",\"repeat-on\":\"FAILURE\"|\"SUCCESS\"}; BRANCH on expressions = {\"type\":\"BRANCH\",\"evaluate-labels\":\"true\"} with the expression in each child's label; TRY/CATCH = adjacent SEQUENCE steps with \"form\":\"TRY\"/\"CATCH\".\n2. A node that does not exist yet is created first (flow service shell via serviceAdd, any other node_type via makeNode): with watt.server.ns.lockingMode=full, putNode locks the node before writing and a missing node fails with [ISS.0081.9001]. No separate flow_service_create / document_type_create call is needed.\n3. Unless verify=false, the node is read back and the step counts per type are compared with what was sent; the answer carries `verification` and a deficit is an error.\nParent FOLDERS still have to exist (folder_create), node_nsName never contains the package name, and doc types referenced as RecordRef must exist before the service.\n\nThe node_data JSON must follow the IS Values serialization format.\n\nEXAMPLE - Complete flow service with signature and flow logic:\n{\n  \"node_nsName\": \"mypackage.services:greet\",\n  \"node_pkg\": \"MyPackage\",\n  \"node_type\": \"service\",\n  \"svc_type\": \"flow\",\n  \"svc_subtype\": \"default\",\n  \"svc_sigtype\": \"java 3.5\",\n  \"stateless\": \"yes\",\n  \"pipeline_option\": 1,\n  \"svc_sig\": {\n    \"sig_in\": {\n      \"node_type\": \"record\", \"field_type\": \"record\", \"field_dim\": \"0\", \"nillable\": \"true\",\n      \"rec_fields\": [\n        {\"node_type\": \"field\", \"field_name\": \"name\", \"field_type\": \"string\", \"field_dim\": \"0\", \"nillable\": \"true\"}\n      ]\n    },\n    \"sig_out\": {\n      \"node_type\": \"record\", \"field_type\": \"record\", \"field_dim\": \"0\", \"nillable\": \"true\",\n      \"rec_fields\": [\n        {\"node_type\": \"field\", \"field_name\": \"greeting\", \"field_type\": \"string\", \"field_dim\": \"0\", \"nillable\": \"true\"}\n      ]\n    }\n  },\n  \"flow\": {\n    \"type\": \"ROOT\", \"version\": \"3.0\", \"cleanup\": \"true\",\n    \"nodes\": [\n      {\n        \"type\": \"MAP\", \"mode\": \"STANDALONE\",\n        \"nodes\": [\n          {\"type\": \"MAPSET\", \"field\": \"/name;1;0\", \"overwrite\": \"false\",\n           \"d_enc\": \"XMLValues\", \"mapseti18n\": \"true\",\n           \"data\": \"<Values version=\\\"2.0\\\"><value name=\\\"xml\\\">World</value></Values>\"}\n        ]\n      },\n      {\n        \"type\": \"INVOKE\", \"service\": \"pub.string:concat\",\n        \"validate-in\": \"$none\", \"validate-out\": \"$none\",\n        \"nodes\": [\n          {\"type\": \"MAP\", \"mode\": \"INPUT\", \"nodes\": [\n            {\"type\": \"MAPSET\", \"field\": \"/inString1;1;0\", \"overwrite\": \"true\",\n             \"d_enc\": \"XMLValues\", \"mapseti18n\": \"true\",\n             \"data\": \"<Values version=\\\"2.0\\\"><value name=\\\"xml\\\">Hello, </value></Values>\"},\n            {\"type\": \"MAPCOPY\", \"from\": \"/name;1;0\", \"to\": \"/inString2;1;0\"}\n          ]},\n          {\"type\": \"MAP\", \"mode\": \"OUTPUT\", \"nodes\": [\n            {\"type\": \"MAPCOPY\", \"from\": \"/value;1;0\", \"to\": \"/greeting;1;0\"}\n          ]}\n        ]\n      }\n    ]\n  }\n}"
+        description = "Create or update a namespace node (flow service, document type, etc.) via the IS putNode API.\n\nThis is THE core API for creating flow services with full logic, signatures, and flow steps.\nIt also works for updating document types with field definitions.\n\nWhat happens around the raw call (each is the fix for a silent failure seen on IS 12.1):\n1. The flow tree is validated first: a step type the flow compiler does not know (REPEAT, TRY, CATCH, IF ...) or a key it does not read (label-expressions, repeat-interval ...) is refused with the correct spelling, because IS would drop the step and its whole subtree without any error. Retry loop = {\"type\":\"RETRY\",\"count\":\"3\",\"backoff\":\"5\",\"repeat-on\":\"FAILURE\"|\"SUCCESS\"}; BRANCH on expressions = {\"type\":\"BRANCH\",\"evaluate-labels\":\"true\"} with the expression in each child's label; TRY/CATCH = adjacent SEQUENCE steps with \"form\":\"TRY\"/\"CATCH\".\n2. A node that does not exist yet is created first (flow service shell via serviceAdd, any other node_type via makeNode): with watt.server.ns.lockingMode=full, putNode locks the node before writing and a missing node fails with [ISS.0081.9001]. No separate flow_service_create / document_type_create call is needed.\n3. Unless verify=false, the node is read back and the step counts per type are compared with what was sent; the answer carries `verification` and a deficit is an error.\n4. Updating an EXISTING service keeps every stored property node_data does not restate (preserve_properties, default true): stateless, caching, retry, auditoption/auditsettings, allowedHTTPMethods, comment ... -- putNode itself resets each absent key to its default (a redeploy would switch auditing off). The answer lists them in `preserved_properties`. putNode always replaces the whole flow: a payload WITHOUT `flow` for an existing flow service is refused (it would erase the logic); send the complete node, or the dedicated tool for a property (service_audit_set). An explicit empty flow is still accepted. Runtime properties putNode ignores (stateless, caching, cache_ttl, prefetch, retry_max/retry_interval, allowedHTTPMethods, svcInvkURLAlias, check_internal_acls) are applied through serviceInfoSet and read back (`runtime_properties`).\n\nLarge payloads: node_data_file = path of a local JSON file holding the node, or an ARRAY of nodes written in order (doc types before the services that use them), stopping at the first failure -- so generated 30-80 KB definitions do not travel through the conversation. node_data may also be such an array.\nParent FOLDERS still have to exist (folder_create), node_nsName never contains the package name, and doc types referenced as RecordRef must exist before the service.\n\nThe node_data JSON must follow the IS Values serialization format.\n\nEXAMPLE - Complete flow service with signature and flow logic:\n{\n  \"node_nsName\": \"mypackage.services:greet\",\n  \"node_pkg\": \"MyPackage\",\n  \"node_type\": \"service\",\n  \"svc_type\": \"flow\",\n  \"svc_subtype\": \"default\",\n  \"svc_sigtype\": \"java 3.5\",\n  \"stateless\": \"yes\",\n  \"pipeline_option\": 1,\n  \"svc_sig\": {\n    \"sig_in\": {\n      \"node_type\": \"record\", \"field_type\": \"record\", \"field_dim\": \"0\", \"nillable\": \"true\",\n      \"rec_fields\": [\n        {\"node_type\": \"field\", \"field_name\": \"name\", \"field_type\": \"string\", \"field_dim\": \"0\", \"nillable\": \"true\"}\n      ]\n    },\n    \"sig_out\": {\n      \"node_type\": \"record\", \"field_type\": \"record\", \"field_dim\": \"0\", \"nillable\": \"true\",\n      \"rec_fields\": [\n        {\"node_type\": \"field\", \"field_name\": \"greeting\", \"field_type\": \"string\", \"field_dim\": \"0\", \"nillable\": \"true\"}\n      ]\n    }\n  },\n  \"flow\": {\n    \"type\": \"ROOT\", \"version\": \"3.0\", \"cleanup\": \"true\",\n    \"nodes\": [\n      {\n        \"type\": \"MAP\", \"mode\": \"STANDALONE\",\n        \"nodes\": [\n          {\"type\": \"MAPSET\", \"field\": \"/name;1;0\", \"overwrite\": \"false\",\n           \"d_enc\": \"XMLValues\", \"mapseti18n\": \"true\",\n           \"data\": \"<Values version=\\\"2.0\\\"><value name=\\\"xml\\\">World</value></Values>\"}\n        ]\n      },\n      {\n        \"type\": \"INVOKE\", \"service\": \"pub.string:concat\",\n        \"validate-in\": \"$none\", \"validate-out\": \"$none\",\n        \"nodes\": [\n          {\"type\": \"MAP\", \"mode\": \"INPUT\", \"nodes\": [\n            {\"type\": \"MAPSET\", \"field\": \"/inString1;1;0\", \"overwrite\": \"true\",\n             \"d_enc\": \"XMLValues\", \"mapseti18n\": \"true\",\n             \"data\": \"<Values version=\\\"2.0\\\"><value name=\\\"xml\\\">Hello, </value></Values>\"},\n            {\"type\": \"MAPCOPY\", \"from\": \"/name;1;0\", \"to\": \"/inString2;1;0\"}\n          ]},\n          {\"type\": \"MAP\", \"mode\": \"OUTPUT\", \"nodes\": [\n            {\"type\": \"MAPCOPY\", \"from\": \"/value;1;0\", \"to\": \"/greeting;1;0\"}\n          ]}\n        ]\n      }\n    ]\n  }\n}"
     )]
     async fn put_node(
         &self,
         Parameters(p): Parameters<PutNodeParam>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.get_client(&p.instance)?;
-        let data = match parse_json(&p.node_data) {
-            Ok(v) => v,
-            Err(e) => return error_result(&e),
+        let data = match (&p.node_data, &p.node_data_file) {
+            (Some(_), Some(_)) => {
+                return error_result("give node_data OR node_data_file, not both");
+            }
+            (None, None) => {
+                return error_result(
+                    "node_data (the node as JSON text) or node_data_file (path of a JSON file) is required",
+                );
+            }
+            (Some(text), None) => match parse_json(text) {
+                Ok(v) => v,
+                Err(e) => return error_result(&e),
+            },
+            (None, Some(path)) => match self.read_local_json(path) {
+                Ok(v) => v,
+                Err(e) => return error_result(&e),
+            },
         };
-        match c.put_node(&data, p.verify.unwrap_or(true)).await {
-            Ok(v) => json_result(&v),
-            Err(e) => error_result(&format!("putNode failed: {e}")),
+        let verify = p.verify.unwrap_or(true);
+        let preserve = p.preserve_properties.unwrap_or(true);
+        match data {
+            // Several nodes: written in order (doc types before the services
+            // that reference them), stopping at the first failure.
+            Value::Array(nodes) => {
+                let total = nodes.len();
+                let mut written = Vec::with_capacity(total);
+                for (i, node) in nodes.iter().enumerate() {
+                    let name = node
+                        .get("node_nsName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                        .to_string();
+                    match c.put_node(node, verify, preserve).await {
+                        Ok(v) => written.push(v),
+                        Err(e) => {
+                            return error_result(
+                                &serde_json::to_string_pretty(&json!({
+                                    "error": format!("node {} of {total} ({name}) failed: {e}", i + 1),
+                                    "written": written,
+                                    "not_attempted": total - i - 1,
+                                }))
+                                .unwrap_or_default(),
+                            );
+                        }
+                    }
+                }
+                json_result(&json!({"status": "ok", "count": written.len(), "nodes": written}))
+            }
+            node => match c.put_node(&node, verify, preserve).await {
+                Ok(v) => json_result(&v),
+                Err(e) => error_result(&format!("putNode failed: {e}")),
+            },
         }
     }
 
@@ -1045,7 +1242,9 @@ impl WmServer {
         }
     }
 
-    #[tool(description = "Delete a streaming connection alias (must be disabled first).")]
+    #[tool(
+        description = "Delete a streaming connection alias (must be disabled first). Accepts the alias name or its qualified name wm_default.eda.alias:<alias>; the qualified name is what IS needs."
+    )]
     async fn streaming_connection_delete(
         &self,
         Parameters(p): Parameters<StreamingConnectionNameParam>,
@@ -1100,17 +1299,31 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Create a streaming event specification (topic mapping).\n\nMaps a Kafka topic to an IS event with key/value type definitions.\nKey/value types: none, RAW, STRING, JSON, XML, DOUBLE, FLOAT, INTEGER, LONG."
+        description = "Create a streaming event specification (topic mapping).\n\nMaps a Kafka topic to an IS event with key/value type definitions.\nKey/value types: none, RAW, STRING, JSON, XML, DOUBLE, FLOAT, INTEGER, LONG.\n\nThe name is qualified \"namespace:name\" (a bare name gets wm_default.eda.eventspec:), the spec belongs to a package (default: the alias's), and the topic must already exist on brokers that do not auto-create topics. Failures that IS answers as HTTP 200 + success=false are returned as errors."
     )]
     async fn streaming_event_source_create(
         &self,
         Parameters(p): Parameters<StreamingEventSourceCreateParam>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.get_client(&p.instance)?;
+        let package = match p
+            .package
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pk) => pk.to_string(),
+            None => match c.streaming_alias_package(&p.create_alias_name).await {
+                Ok(pk) => pk,
+                Err(e) => return error_result(&e),
+            },
+        };
         let mut settings = json!({
-            "create_aliasName": p.create_alias_name,
-            "create_referenceId": p.create_reference_id,
-            "topicName": p.topic_name,
+            "create_aliasName": crate::client::streaming::alias_full_name(&p.create_alias_name),
+            "create_referenceId": crate::client::streaming::event_spec_reference(&p.create_reference_id),
+            "eventSpecPackage": package,
+            "destinationName": p.topic_name.trim(),
+            "destinationType": "TOPIC",
         });
         let obj = settings.as_object_mut().unwrap();
         if let Some(v) = &p.key_type {
@@ -1667,7 +1880,7 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Add a scheduled task.\n\nRequired settings: service (full path e.g. \"mypkg.services:myService\"), description, type (\"once\"/\"repeat\"/\"complex\"), target (\"$any\" or specific server).\nFor once: startDate (MM/dd/yyyy), startTime (HH:mm:ss).\nFor repeat: interval (milliseconds), startDate, startTime.\nOptional: endDate, endTime, inputs (JSON string of service input params).\n\nReturns the task OID on success."
+        description = "Add a scheduled task.\n\nRequired settings: service (full path e.g. \"mypkg.services:myService\"), description, type (\"once\"/\"repeat\"/\"complex\"), target (\"$any\" or specific server).\nFor once: date (yyyy/MM/dd) and time (HH:mm:ss) -- startDate/startTime are accepted and renamed.\nFor repeat: interval in SECONDS (wm.server.schedule:addTask multiplies it by 1000: \"5000\" means 83 minutes) -- or interval_ms, converted -- plus start-date (yyyy/MM/dd), start-time (HH:mm:ss) -- startDate/startTime are accepted and renamed; IS ignores any other key silently and starts the task NOW.\nOptional: runAsUser (defaults to the MCP account: a task without it runs with NO rights and every run fails with [ISS.0084.9004] Access Denied, visible only in lastError), doNotOverlap (\"true\" = skip a run while the previous one still runs), end-date, end-time (or endDate/endTime), inputs (JSON string of service input params).\n\nThe task is read back (getUserTask: oid, nextRun, interval in ms, execState). When the first run is due within 60 s the call waits for it, and a lastError fails the call (the task stays scheduled)."
     )]
     async fn scheduler_task_add(
         &self,
@@ -1696,7 +1909,9 @@ impl WmServer {
         }
     }
 
-    #[tool(description = "Update a scheduled task's settings.")]
+    #[tool(
+        description = "Update a scheduled task's settings (same keys as scheduler_task_add: interval in SECONDS or interval_ms, runAsUser, doNotOverlap ...). The task is read back, and its next run awaited when due within 60 s; a lastError fails the call."
+    )]
     async fn scheduler_task_update(
         &self,
         Parameters(p): Parameters<SchedulerTaskUpdateParam>,
@@ -2684,7 +2899,7 @@ impl WmServer {
     // ── Package Management Extended ────────────────────────────────────
 
     #[tool(
-        description = "Delete a package from the IS (removes all contents). Package must be disabled first."
+        description = "Delete a package from the IS with everything in it (an enabled package too; IS checks no dependency: run ns_dep_get_dependents on its folders first). Checks the package is gone. IS keeps the package's emptied folders in memory (owned by no package, not on disk) until it restarts: the answer lists them as `lingering_folders`. They are harmless; node_delete cannot remove them unless folder_create first gives them a package again."
     )]
     async fn package_delete(
         &self,
@@ -4255,50 +4470,54 @@ impl WmServer {
     // Namespace Dependency Analysis
     // ═══════════════════════════════════════════════════════════════
 
-    #[tool(description = "Get nodes that depend on the given node (what uses this).")]
+    #[tool(
+        description = "What uses a node -- the check to run BEFORE node_delete. Gives a folder to check everything under it: only users OUTSIDE the folder count. Answer: `dependents` per node (name, package, type, paths inside the dependent, lock), `external_dependents` (each with `uses`), and `safe_to_delete` (true when nothing outside uses it). A missing node is an error (IS itself skips it silently)."
+    )]
     async fn ns_dep_get_dependents(
         &self,
         Parameters(p): Parameters<NsDepNodeParam>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.get_client(&p.instance)?;
-        match c.ns_dependency_get_dependents(&p.node_name).await {
+        match c.ns_dependents_report(p.node_name.trim()).await {
             Ok(v) => json_result(&v),
             Err(e) => error_result(&format!("Failed: {e}")),
         }
     }
 
-    #[tool(description = "Get nodes that the given node references (what this depends on).")]
+    #[tool(
+        description = "What a node uses: its direct references (services it invokes, document types in its signature or mappings...) with the paths where they appear, unresolved ones flagged, plus the nodes reachable through them (`reachable_through_them`)."
+    )]
     async fn ns_dep_get_references(
         &self,
         Parameters(p): Parameters<NsDepNodeParam>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.get_client(&p.instance)?;
-        match c.ns_dependency_get_references(&p.node_name).await {
+        match c.ns_references_report(p.node_name.trim()).await {
             Ok(v) => json_result(&v),
             Err(e) => error_result(&format!("Failed: {e}")),
         }
     }
 
-    #[tool(description = "Get unresolved references in a package (missing dependencies).")]
+    #[tool(
+        description = "Unresolved references -- invoked services, document types, specifications that do not exist, undefined global variables -- in a whole package (package_name), a folder or a single node (node_name). Run it before exporting/deploying a package or after deleting/renaming nodes. Each problem is reported once, in the node that holds it (`in`, `kind` node|global_variable, `paths`, `reached_from` = checked nodes whose calls lead there, `outside_scope` when the holder is not in the checked scope). IS flags every %name% of a MAPSET with global variable substitution, even defined ones: they are checked against the global variables and the MAPSET flags and moved to `global_variables_defined` / `pipeline_variables` (not problems). `summary: true` = counts per missing name. `clean` = nothing missing."
+    )]
     async fn ns_dep_get_unresolved(
         &self,
         Parameters(p): Parameters<NsDepUnresolvedParam>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.get_client(&p.instance)?;
-        match c.ns_dependency_get_unresolved(&p.package_name).await {
-            Ok(v) => json_result(&v),
-            Err(e) => error_result(&format!("Failed: {e}")),
-        }
-    }
-
-    #[tool(description = "Search namespace nodes by name substring. Optional node type filter.")]
-    async fn ns_dep_search(
-        &self,
-        Parameters(p): Parameters<NsDepSearchParam>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let c = self.get_client(&p.instance)?;
+        let package = p
+            .package_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let node = p
+            .node_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         match c
-            .ns_dependency_search(&p.search_string, p.node_type.as_deref())
+            .ns_unresolved_report(package, node, p.summary.unwrap_or(false))
             .await
         {
             Ok(v) => json_result(&v),
@@ -4307,15 +4526,21 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Preview what would change when refactoring (renaming/moving) a namespace node."
+        description = "Find namespace nodes whose name contains a text (case-insensitive), optionally of one type (service, flow, java, document_type, specification) and one package. Folders are not listed (node_list browses them). Answer: `results` [{name, package}], `count`, `truncated`."
     )]
-    async fn ns_dep_refactor_preview(
+    async fn ns_dep_search(
         &self,
-        Parameters(p): Parameters<NsDepRefactorParam>,
+        Parameters(p): Parameters<NsDepSearchParam>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.get_client(&p.instance)?;
+        let limit = p.limit.unwrap_or(200).clamp(1, 2000);
+        let package = p
+            .package_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         match c
-            .ns_dependency_refactor_preview(&p.old_name, &p.new_name)
+            .ns_search_report(&p.search_string, p.node_type.as_deref(), package, limit)
             .await
         {
             Ok(v) => json_result(&v),
@@ -4323,14 +4548,51 @@ impl WmServer {
         }
     }
 
-    #[tool(description = "Refactor (rename/move) a namespace node and update all references.")]
+    #[tool(
+        description = "Dry run of ns_dep_refactor: what renaming/moving a node would change, writing nothing. Answer: `dependents_to_update` (nodes whose references IS would rewrite, with the paths), `folders_to_create`, `blocked_by_locks`, `can_rename` and `problems` (target exists, folder given, missing top-level folder, dependents locked by someone else)."
+    )]
+    async fn ns_dep_refactor_preview(
+        &self,
+        Parameters(p): Parameters<NsDepRefactorParam>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let c = self.get_client(&p.instance)?;
+        match c
+            .ns_rename_plan(
+                p.old_name.trim(),
+                p.new_name.trim(),
+                p.target_package.as_deref(),
+            )
+            .await
+        {
+            Ok(v) => json_result(&v),
+            Err(e) => error_result(&format!("Failed: {e}")),
+        }
+    }
+
+    #[tool(
+        description = "Rename or move a node (service, document type, specification...) and rewrite every reference to it -- INVOKE targets, signature document references, typed map paths (wm.server.ns.dependency:changeNSName, what Designer's Rename does). Run ns_dep_refactor_preview first. Refused before writing when the target exists, the node is a folder, the target's top-level folder is missing, or a dependent is locked by someone else. Verified afterwards: old name gone, new name present, dependents now pointing to it (`verification`)."
+    )]
     async fn ns_dep_refactor(
         &self,
         Parameters(p): Parameters<NsDepRefactorParam>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.get_client(&p.instance)?;
-        match c.ns_dependency_refactor(&p.old_name, &p.new_name).await {
-            Ok(v) => json_result(&v),
+        match c
+            .ns_rename(
+                p.old_name.trim(),
+                p.new_name.trim(),
+                p.target_package.as_deref(),
+                p.update_references.unwrap_or(true),
+            )
+            .await
+        {
+            Ok(v) => {
+                if v.get("status").and_then(Value::as_str) == Some("renamed") {
+                    json_result(&v)
+                } else {
+                    error_result(&serde_json::to_string_pretty(&v).unwrap_or_default())
+                }
+            }
             Err(e) => error_result(&format!("Failed: {e}")),
         }
     }
@@ -5322,14 +5584,16 @@ impl ServerHandler for WmServer {
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
         let all_tools = self.tool_router.list_all();
-        let filtered: Vec<Tool> = if self.scopes.is_empty() {
-            all_tools
-        } else {
-            all_tools
-                .into_iter()
-                .filter(|t| crate::scopes::is_tool_allowed(&t.name, &self.scopes))
-                .collect()
-        };
+        // saas_* tools cannot do anything without a tenant: keep them out of
+        // the tool budget of IS-only deployments.
+        let has_saas = !self.saas.is_empty();
+        let filtered: Vec<Tool> = all_tools
+            .into_iter()
+            .filter(|t| has_saas || !t.name.starts_with("saas_"))
+            .filter(|t| {
+                self.scopes.is_empty() || crate::scopes::is_tool_allowed(&t.name, &self.scopes)
+            })
+            .collect();
         std::future::ready(Ok(ListToolsResult {
             tools: filtered,
             ..Default::default()
@@ -5439,6 +5703,7 @@ impl ServerHandler for WmServer {
                 "- NEVER prefix node_nsName with the package name; the package goes ONLY in node_pkg\n",
                 "  (node_nsName is the folder path + service, e.g. orders.api:create, NOT MyPackage.orders.api:create -- prefixing the path with the package causes a 500)\n",
                 "- put_node is the core API for creating/updating flow services with full logic\n",
+                "- Java services: java_service_create (body, imports, signature, javac compile) -- never serviceAdd + putSource by hand\n",
                 "- sig_in/sig_out MUST have javaclass:\"com.wm.util.Values\"\n",
                 "- WmPath: /fieldName;type;dim where type: 1=String, 2=Record, 3=Object, 4=RecordRef\n",
                 "- LOOP over record arrays: MAPCOPY MUST use type 4 (RecordRef) with doc type qualifier:\n",
@@ -5449,6 +5714,7 @@ impl ServerHandler for WmServer {
                 "MARKETPLACE: Use marketplace_search/install to find and install packages from packages.webmethods.io.\n",
                 "JAR INSTALLER: Use install_jars to download JARs from Maven Central and install into IS.\n",
                 "FLOW DEBUGGING: Use flow_debug_start/execute/close to step through services.\n",
+                "SAAS (IBM webMethods Hybrid Integration): the saas_* tools (listed only when a tenant is configured) drive an IWHI tenant with its API key only (never a console session; what the key cannot do is listed in SAAS_API_GAP.md). Read 'wm://docs/saas-reference' first, start with saas_status. IS -> SaaS: saas_flow_migrate_from_is, then saas_flow_compare_with_is must report every case identical. Invoke flow services with saas_flow_invoke (the public /flows/{f}/run ignores inputs). Never ask the user to paste secrets in the chat.\n",
                 "UNIT TESTING: Read 'wm://docs/unit-test-reference' first. test_suite_create writes a Unit Test Framework suite (Designer-compatible XML + pipeline files) into a package, test_suite_list shows what exists, test_run executes it, then test_report (readable per-case table), test_text_report / test_junit_report (raw text/XML). mock_load mocks a service for the whole IS (scope 'server'); mock_clear_all afterwards.\n",
             ))
     }

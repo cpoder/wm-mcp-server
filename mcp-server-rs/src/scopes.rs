@@ -6,6 +6,12 @@
 /// Returns the scope(s) for a given tool name.
 pub fn tool_scope(name: &str) -> &'static [&'static str] {
     match name {
+        // ── saas ────────────────────────────────────────────────
+        // IBM webMethods Hybrid Integration tenants: a different product
+        // surface (projects, runtimes, control plane), so one scope of its
+        // own that an operator adds or leaves out as a whole.
+        n if n.starts_with("saas_") => &["saas"],
+
         // ── admin ───────────────────────────────────────────────
         "is_status" | "is_shutdown" | "list_instances" => &["admin", "monitor"],
         n if n.starts_with("user_") || n.starts_with("group_") || n.starts_with("acl_") => {
@@ -32,15 +38,25 @@ pub fn tool_scope(name: &str) -> &'static [&'static str] {
         // requested on its own without pulling in SAP/flat-file/doc-type
         // generation/debugging/testing tools that "develop" also covers).
         "dsl_validate" | "fsl_deploy" | "fsl_extract" | "service_invoke" | "node_list"
-        | "node_get" | "node_delete" | "folder_create" => &["fsl-develop", "develop"],
+        | "node_get" | "node_delete" | "node_unlock" | "folder_create" => {
+            &["fsl-develop", "develop"]
+        }
         "package_create" | "package_list" | "package_reload" | "package_info" => {
             &["fsl-develop", "develop", "deploy"]
         }
 
         // ── develop ─────────────────────────────────────────────
-        "flow_service_create" | "put_node" | "document_type_create" | "mapset_value" => {
-            &["develop"]
-        }
+        "flow_service_create"
+        | "put_node"
+        | "document_type_create"
+        | "mapset_value"
+        | "java_service_create"
+        | "java_service_get" => &["develop"],
+        // Per-service audit settings: written like a node (develop), read by
+        // whoever watches the runtime (monitor).
+        "service_audit_get" | "service_audit_set" => &["develop", "monitor"],
+        // MSR configuration-variables reference: externalised configuration.
+        "config_variables_get" => &["deploy"],
         n if n.starts_with("flow_debug_") => &["develop"],
         n if n.starts_with("test_") || n.starts_with("mock_") => &["develop"],
         n if n.starts_with("doctype_gen_") || n.starts_with("sap_") => &["develop"],
@@ -145,6 +161,7 @@ mod tests {
         "messaging",
         "monitor",
         "network",
+        "saas",
         "readonly",
     ];
 

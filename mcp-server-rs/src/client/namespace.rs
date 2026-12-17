@@ -68,16 +68,64 @@ impl super::ISClient {
         Ok(v.get("node").is_some_and(|n| !n.is_null()))
     }
 
-    pub async fn node_delete(&self, name: &str) -> Result<Value, String> {
+    /// Delete a node and check it is gone. IS needs `node_pkg` for a folder
+    /// ([ISC.0081.9009] No package specified otherwise): taken from
+    /// `package`, else inferred from the nodes under (or above) the folder.
+    pub async fn node_delete(&self, name: &str, package: Option<&str>) -> Result<Value, String> {
+        let node = self.node_get_json(name).await?;
+        let Some(kind) = node.get("node").filter(|n| !n.is_null()).map(|n| {
+            n.get("node_type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string()
+        }) else {
+            return Err(format!("{name} does not exist"));
+        };
+        let package = match (package, kind == "interface") {
+            (Some(p), _) => Some(p.to_string()),
+            (None, true) => Some(self.ns_folder_package(name).await?),
+            (None, false) => None,
+        };
+        let mut payload = json!({"node_nsName": name});
+        if let Some(p) = &package {
+            payload["node_pkg"] = json!(p);
+        }
         let r = self
             .client
             .post(self.url("/invoke/wm.server.ns/deleteNode"))
-            .json(&json!({"node_nsName": name}))
+            .json(&payload)
             .send()
             .await
             .map_err(|e| e.to_string())?;
         super::read_checked(r).await?;
-        Ok(json!({"status": "deleted", "node": name}))
+        let after = self.node_get_json(name).await?;
+        if after.get("node").is_some_and(|n| !n.is_null()) {
+            if kind != "interface" {
+                return Err(format!("IS answered OK but {name} still exists"));
+            }
+            let why = match self.ns_nodes_under(name).await {
+                Ok(left) if left.is_empty() => {
+                    format!(
+                        "no node is left under it: {}",
+                        super::namespace_deps::LINGERING_FOLDER
+                    )
+                }
+                Ok(left) => format!(
+                    "other packages still have nodes under it ({} node(s), e.g. {})",
+                    left.len(),
+                    left[0]
+                ),
+                Err(e) => format!("could not list what is under it: {e}"),
+            };
+            return Err(format!(
+                "IS answered OK but folder {name} still exists: {why}"
+            ));
+        }
+        let mut out = json!({"status": "deleted", "node": name, "kind": if kind == "interface" { "folder" } else { kind.as_str() }});
+        if let Some(p) = package {
+            out["package"] = json!(p);
+        }
+        Ok(out)
     }
 
     /// Create one folder level. Idempotent: an existing folder answers
@@ -85,7 +133,16 @@ impl super::ISClient {
     /// in package`, so a provisioning script can be re-run.
     pub async fn folder_create(&self, package: &str, folder_path: &str) -> Result<Value, String> {
         match self.make_node("interface", package, folder_path).await {
-            Ok(_) => Ok(json!({"status": "created", "folder": folder_path, "package": package})),
+            Ok(_) => {
+                // A new folder is locked for its creator (lockingMode=full).
+                let lock = self.release_lock_taken(folder_path, None).await;
+                let mut out =
+                    json!({"status": "created", "folder": folder_path, "package": package});
+                if let Some(o) = out.as_object_mut() {
+                    o.extend(lock);
+                }
+                Ok(out)
+            }
             Err(e) if super::services::is_already_exists(&e) => {
                 Ok(json!({"status": "exists", "folder": folder_path, "package": package}))
             }

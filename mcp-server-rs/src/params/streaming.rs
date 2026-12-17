@@ -37,12 +37,22 @@ pub struct StreamingConnectionNameParam {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct StreamingEventSourceCreateParam {
-    #[schemars(description = "Connection alias name this event spec belongs to")]
+    #[schemars(
+        description = "Connection alias this event spec belongs to: its name (\"MyPkg_kafka\") or qualified name (\"wm_default.eda.alias:MyPkg_kafka\")"
+    )]
     pub create_alias_name: String,
-    #[schemars(description = "Event specification name (unique within the connection alias)")]
+    #[schemars(
+        description = "Event specification name. IS requires a qualified \"namespace:name\": a bare name gets the default namespace (\"orders\" -> \"wm_default.eda.eventspec:orders\"), which is what triggers and streaming_send_events then reference."
+    )]
     pub create_reference_id: String,
-    #[schemars(description = "Kafka topic name")]
+    #[schemars(
+        description = "Kafka topic name (must exist when the broker does not auto-create topics)"
+    )]
     pub topic_name: String,
+    #[schemars(
+        description = "Package that owns the event specification (default: the alias's package)"
+    )]
+    pub package: Option<String>,
     #[schemars(
         description = "Key type: none, RAW, STRING, JSON, XML, DOUBLE, FLOAT, INTEGER, LONG"
     )]

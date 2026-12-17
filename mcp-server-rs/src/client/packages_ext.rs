@@ -3,21 +3,94 @@ use serde_json::{Value, json};
 impl super::ISClient {
     // ── Package Management Extended ────────────────────────────
 
+    /// Delete a package, check it is gone, and say which of its top-level
+    /// folders IS keeps: empty ones it leaves in memory (owned by no package
+    /// any more, not on disk) and ones other packages still use.
     pub async fn package_delete(&self, package_name: &str) -> Result<Value, String> {
-        self.invoke_get(&format!(
-            "wm.server.packages/packageDelete?package={package_name}"
-        ))
-        .await
+        let pkg = package_name.trim();
+        let top_folders: Vec<String> = self
+            .node_list(pkg, "")
+            .await
+            .ok()
+            .and_then(|v| v.get("nodeList").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter(|n| {
+                n.pointer("/node_type/type_name").and_then(Value::as_str) == Some("interface")
+            })
+            .filter_map(|n| {
+                n.get("node_nsName")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        let mut v = self
+            .invoke_get(&format!("wm.server.packages/packageDelete?package={pkg}"))
+            .await?;
+        // packageDelete answers HTTP 200 for a failure too ("-3" = Unknown package).
+        if let Some(e) = super::packages::package_failure(&v) {
+            return Err(e);
+        }
+        // The answer carries package lists: check them, then drop them.
+        let listed = |key: &str| {
+            v.get(key).and_then(Value::as_array).is_some_and(|a| {
+                a.iter().any(|p| {
+                    p.as_str().or_else(|| p.get("name").and_then(Value::as_str)) == Some(pkg)
+                })
+            })
+        };
+        let still_listed = listed("packages") || listed("deleteable");
+        if let Some(o) = v.as_object_mut() {
+            o.remove("packages");
+            o.remove("deleteable");
+        }
+        if still_listed {
+            return Err(format!(
+                "IS answered {} but package {pkg} is still listed",
+                v.get("message").and_then(Value::as_str).unwrap_or("OK")
+            ));
+        }
+        let mut lingering = Vec::new();
+        let mut shared = Vec::new();
+        for f in &top_folders {
+            if !self.node_exists(f).await.unwrap_or(false) {
+                continue;
+            }
+            match self.ns_nodes_under(f).await {
+                Ok(left) if left.is_empty() => lingering.push(f.clone()),
+                Ok(_) => shared.push(f.clone()),
+                Err(_) => {}
+            }
+        }
+        v["status"] = json!("deleted");
+        if !lingering.is_empty() {
+            v["lingering_folders"] = json!(lingering);
+            v["note"] = json!(format!(
+                "node_get still finds these folders (and their subfolders): each is {}",
+                super::namespace_deps::LINGERING_FOLDER
+            ));
+        }
+        if !shared.is_empty() {
+            v["folders_kept_for_other_packages"] = json!(shared);
+        }
+        Ok(v)
     }
 
     pub async fn package_info(&self, package_name: &str) -> Result<Value, String> {
-        self.invoke_get(&format!(
-            "wm.server.packages/packageInfo?package={package_name}"
-        ))
-        .await
+        let v = self
+            .invoke_get(&format!(
+                "wm.server.packages/packageInfo?package={package_name}"
+            ))
+            .await?;
+        match super::packages::package_failure(&v) {
+            Some(e) => Err(e),
+            None => Ok(v),
+        }
     }
 
     pub async fn package_dependencies(&self, package_name: &str) -> Result<Value, String> {
+        // Unknown package: NullPointerException in getDependenciesList.
+        self.require_package(package_name).await?;
         self.invoke_get(&format!(
             "wm.server.packages/getDependenciesList?package={package_name}"
         ))
@@ -148,6 +221,8 @@ impl super::ISClient {
     // ── Package Management Extended (Tier 1 gaps) ────────────────
 
     pub async fn package_settings(&self, package_name: &str) -> Result<Value, String> {
+        // Unknown package: an empty answer, not an error.
+        self.require_package(package_name).await?;
         self.invoke_get(&format!(
             "wm.server.packages/packageSettings?package={package_name}"
         ))
@@ -155,6 +230,8 @@ impl super::ISClient {
     }
 
     pub async fn package_compile(&self, package_name: &str) -> Result<Value, String> {
+        // Unknown package: an empty answer, not an error.
+        self.require_package(package_name).await?;
         self.invoke_post(
             "wm.server.packages:compilePackage",
             &json!({"package": package_name}),

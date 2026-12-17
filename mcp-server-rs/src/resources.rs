@@ -11,6 +11,12 @@ pub struct DocResource {
 
 pub const RESOURCES: &[DocResource] = &[
     DocResource {
+        uri: "wm://docs/saas-reference",
+        name: "IBM webMethods Hybrid Integration (SaaS) Reference",
+        description: "How the saas_* tools reach an IWHI tenant with its API key only (public REST APIs, control plane and external edge routes), flow services vs Develop-Anywhere flows (creation, FSL read-back, invocation, migration from an Integration Server, comparison), workflows / webhooks / triggers / monitoring / alert rules, project lifecycle (publish, deploy, share, versions, configurations, variables, vault, schedules, reference data), events and REST API invocation, the hybrid control plane (runtimes, security stores), verified pitfalls, and what has no API-key route (SAAS_API_GAP.md).",
+        content: SAAS_REF,
+    },
+    DocResource {
         uri: "wm://docs/flow-language-reference",
         name: "Flow Language Reference",
         description: "Complete reference for webMethods flow service development via putNode API: how put_node creates and verifies nodes, step types and their exact keys (RETRY, evaluate-labels), WmPath format, mapping rules, LOOP patterns, and working examples.",
@@ -51,6 +57,12 @@ pub const RESOURCES: &[DocResource] = &[
         name: "On-Prem Provisioning, Database & JDBC Setup",
         description: "How to install add-on products (Trading Networks, EDIINT/AS2, EDI) with the IBM Installer in CLI mode, apply fixes with Update Manager (SUM), create database components with the Database Configurator (DCC) for PostgreSQL, and wire JDBC pools + functional aliases. Captures non-obvious gotchas: the PTY-required installer password prompt, the updateFunctionalAlias isolationlevel requirement, and the IS-restart-required rule for Trading Networks.",
         content: ONPREM_PROVISIONING_REF,
+    },
+    DocResource {
+        uri: "wm://docs/msr-runtime-ops",
+        name: "MSR 12.1 Runtime Operations, Containerisation & WmStreaming",
+        description: "Verified facts for MSR 12.1: required fixes (JDBC Adapter/FlatFile load failures on GA), building the container image, externalised configuration variables (SAG_IS_CONFIG_PROPERTIES, $env{}, exact keys, config_variables_get), restarting the Kafka alias after a container start, the streaming trigger lifecycle without Designer (createTrigger target at trigger level, generated target service, complete updateTrigger payload, sendEvents not operational -> forward, success=false answers, qualified alias/event spec names), service properties and audit semantics (auditoption 1 = Always, 2 = top-level only, what putNode resets or ignores, serviceInfoSet), observability (IBM E2E agent OTLP export and its trace condition, /metrics, DSP pages), and flow pitfalls (pub.client:http throws on 503, $retries absent on first RETRY iteration, journal rows rolled back on LOCAL_TRANSACTION).",
+        content: MSR_RUNTIME_OPS_REF,
     },
     DocResource {
         uri: "wm://docs/fsl-language-reference",
@@ -609,14 +621,14 @@ Pipeline variables use `%variableName%`, global variables also use `%GLOBAL_VAR%
 ```json
 {
   "type": "MAPSET", "field": "/url;1;0", "overwrite": "true",
-  "variables": "true", "globalvariables": "true",
+  "variables": "true", "globalVariables": "true",
   "d_enc": "XMLValues", "mapseti18n": "true",
   "data": "<Values version=\"2.0\"><value name=\"xml\">%SERVER_URL%/api/%resourceId%</value></Values>"
 }
 ```
 
 - `"variables": "true"` -- enables pipeline variable substitution (`%pipelineVar%`)
-- `"globalvariables": "true"` -- enables IS global variable substitution (`%GLOBAL_VAR%`)
+- `"globalVariables": "true"` -- enables IS global variable substitution (`%GLOBAL_VAR%`)
 
 ## Service Signature (svc_sig)
 
@@ -789,6 +801,88 @@ const PUTNODE_EXAMPLES: &str = r#"# putNode Working Examples
 All examples below have been tested and verified on IS 11.1 and 12.1. `put_node`
 creates the node when it does not exist (no separate flow_service_create /
 document_type_create call) and verifies the stored step counts afterwards.
+
+## What putNode does to an existing service (read before any redeploy)
+
+- **putNode replaces the whole node.** A partial flow service (e.g. only a
+  property, or a payload without `flow`) ERASES its logic. `put_node` refuses
+  a payload without `flow` for an existing flow service (an explicit
+  `"flow": {"type": "ROOT", "nodes": []}` still empties it on purpose). Always
+  send the complete definition; to change a property only, use the dedicated
+  tool (`service_audit_set` for audit) instead of a hand-made partial node.
+- **Absent keys are reset**, not kept: `auditoption` -> 0 (Never) and
+  `auditsettings` -> defaults, `node_comment`, `is_public`, validator options,
+  `icontext_policy`, `pipeline_option`. A plain redeploy therefore used to
+  switch auditing off. `put_node` now merges the stored node.ndf (read with
+  `wm.server.ns:exportNode`) for every key you do not send
+  (`preserve_properties`, default true; listed in `preserved_properties`).
+- **Runtime properties are IGNORED by putNode**: `stateless`, `caching`,
+  `cache_ttl`, `prefetch`, `prefetch_level`, `retry_max`, `retry_interval`,
+  `allowedHTTPMethods`, `check_internal_acls`, `svcInvkURLAlias`. `put_node`
+  applies the ones you send through `wm.server.services:serviceInfoSet`
+  (restating everything that service would reset) and reads the node back:
+  see `runtime_properties` in the answer. Later, `node_get` shows the stored
+  values under `stored_properties` (getNode itself omits them). Values: "yes"/"no" (or true/false)
+  for flags, integers as strings or numbers, allowedHTTPMethods as a list of
+  verbs (absent = every verb).
+- Large or generated definitions: `node_data_file` (a JSON file holding one
+  node or an ARRAY of nodes, written in order, stopping at the first failure).
+- **Locks** (`watt.server.ns.lockingMode=full`, the MSR default): creating a
+  node (serviceAdd, makeNode, a folder, moveNode) or putNode-ing it locks it
+  for the caller and nothing releases it -- Designer users with another
+  account then see "locked by another user", and their own putNode is refused.
+  `put_node`, `folder_create`, `ns_dep_refactor` and `streaming_trigger_create`
+  (whose createAssets locks the generated folder and service) give back the
+  locks they took (`lock: "released"`, `locks_released`; a lock you held before
+  is kept). Other creation tools (adapter services, generated document types,
+  flow_service_create...) leave theirs: finish with `node_unlock` (`folder` =
+  your package root, `dry_run` first).
+  Services: `wm.server.ns:getNodeLockStatus` (LOCK_STATUS 2 unlocked, 3 you,
+  4 another user, 5 system), `unLockNode`, `getLockedNodesForUser`.
+
+## Renaming, moving and deleting nodes (verified on IS 12.1)
+
+- Before `node_delete`: `ns_dep_get_dependents` on the node -- or on a folder,
+  where only users OUTSIDE the folder count. Delete only when
+  `safe_to_delete` is true. A folder deletion needs the owning package
+  (`node_pkg`; `node_delete` infers it): without it IS answers
+  `[ISC.0081.9009] No package specified`.
+- Rename or move a node WITH its references: `ns_dep_refactor_preview`, then
+  `ns_dep_refactor` (`wm.server.ns.dependency:changeNSName`). IS rewrites the
+  INVOKE targets, the `rec_ref` of signatures and the typed map paths
+  (`/order;4;0;pkg.docs:order/...`) of every dependent. It creates missing
+  intermediate folders, refuses an existing target, cannot rename a folder
+  (NullPointerException, nothing changed), and renames nothing when a dependent
+  is locked by another user. Never rename by put_node + node_delete: the
+  dependents would keep the old name.
+- After deletions, renames or before an export: `ns_dep_get_unresolved` with a
+  package, folder or node lists every reference to a missing node, ONCE, in the
+  node that holds it (`in`; `reached_from` = the checked nodes whose calls lead
+  there; `outside_scope` when that node is outside the checked scope).
+  `summary: true` gives counts per missing name for big packages.
+- `package_delete` removes a package with everything in it, enabled or not,
+  without any dependency check: run `ns_dep_get_dependents` on its folders
+  first. IS then keeps the emptied folders in memory (owned by no package, not
+  on disk) until it restarts: node_get still finds them, getNodeList on them
+  dies with a NullPointerException (no package), deleteNode cannot remove them
+  as they are (`[ISS.0085.9053] invalid package`, or "OK" with the folder still
+  there), and they are harmless (folder_create in a package reuses them, after
+  which node_delete with that package removes them). The answer lists them as
+  `lingering_folders` (verified on IS 12.1).
+- The wm.server.packages services answer HTTP 200 when they fail, with a
+  negative `code` (-2 already exists, -3 unknown package, -4 unknown package
+  on reload); packageSettings / compilePackage answer an empty result and
+  getDependenciesList a NullPointerException for an unknown package, and
+  packageActivate "activates" (registers) an unknown name. The package tools
+  turn all of these into errors and read the package state back
+  (enable/disable/reload/create: `state`).
+- IS's checker reports every `%name%` of a MAPSET with global variable
+  substitution as an unresolved `globalVar_<name>`, even when the global
+  variable exists (verified on IS 12.1). `ns_dep_get_unresolved` checks them
+  against the global variables and the MAPSET flags: `global_variables_defined`
+  and `pipeline_variables` (not a global variable, but the MAPSET also
+  substitutes pipeline variables) are not problems; a global variable missing
+  in a global-only MAPSET stays in `unresolved` (`kind: global_variable`).
 
 ## Example 1: Simple service with MAPSET default value
 
@@ -1336,18 +1430,20 @@ Generate a UUID and timestamp inside a MAP step:
 ```json
 {"type": "MAP", "mode": "STANDALONE", "nodes": [
   {"type": "MAPSET", "field": "/apiUrl;1;0", "overwrite": "true",
-   "variables": "true", "globalvariables": "true",
+   "variables": "true", "globalVariables": "true",
    "d_enc": "XMLValues", "mapseti18n": "true",
    "data": "<Values version=\"2.0\"><value name=\"xml\">%API_BASE_URL%/customers/%customerId%</value></Values>"},
   {"type": "MAPSET", "field": "/password;1;0", "overwrite": "true",
-   "variables": "false", "globalvariables": "true",
+   "variables": "false", "globalVariables": "true",
    "d_enc": "XMLValues", "mapseti18n": "true",
    "data": "<Values version=\"2.0\"><value name=\"xml\">%SERVICE_PASSWORD%</value></Values>"}
 ]}
 ```
 
 - `variables: "true"` -> `%customerId%` is replaced with pipeline variable value
-- `globalvariables: "true"` -> `%API_BASE_URL%` and `%SERVICE_PASSWORD%` are replaced with IS global variable values
+- `globalVariables: "true"` (camelCase: IS ignores `globalvariables` without an error, verified 2026-10-08) -> `%API_BASE_URL%` and `%SERVICE_PASSWORD%` are replaced with IS global variable values
+- Both on (verified on IS 12.1, 2026-11-26): the PIPELINE value wins over a global variable of the same name (a pipeline variable named like a global variable silently shadows it); a name in neither fails the step with `[ISC.0049.9031] Global Variable <name> does not exist` -- also for a name meant as a pipeline variable. Global only: a missing global variable fails the step the same way.
+- `%a/b/c%` reads a path inside a pipeline document (`%order/item/id%`).
 - Common pattern: global vars for server URLs and passwords, pipeline vars for dynamic values
 
 ## Example 15: pub.flow:clearPipeline (preserve specific variables)
@@ -2797,6 +2893,9 @@ Same pattern as FTP but for SFTP connections. Uses `serverAlias` or explicit cre
 
 ## Kafka / Streaming Integration
 
+> On IS/MSR 11.x/12.x the native way is **WmStreaming** (connection alias + streaming trigger + `pub.streaming:send`).
+> See `wm://docs/msr-runtime-ops` for verified createTrigger payloads, alias restart and config-variable keys.
+
 ### Kafka Listener Configuration
 webMethods IS can monitor Kafka topics via the Apache Kafka connector.
 
@@ -3294,3 +3393,478 @@ everything. Clean up: server-scoped mocks affect every caller of the IS.
 - `record: true` captures whatever the service returns today, including bugs:
   read the recorded values in the response before trusting the test.
 "#;
+
+const SAAS_REF: &str = r#"# IBM webMethods Hybrid Integration (SaaS) Reference
+
+The `saas_*` tools drive an IWHI tenant (webMethods Integration,
+`https://<tenant>.<region>.int.ipaas.automation.ibm.com`) **with its API key
+only**: the public REST APIs and the tenant's API-key "external" routes. The
+web console's own session routes are off limits for this server, so whatever
+the tenant offers only to its console (creating classic flow services, REST
+API definitions, ingresses, listeners, messaging, deploy-anywhere sync...) is
+not a tool: the gap is documented in `SAAS_API_GAP.md` at the root of the
+repository, and the tools say so when they hit it. Everything marked *verified*
+was exercised on a test tenant (2026-09-25/26 and 2026-10-16).
+
+## 1. Authentication and surfaces
+
+| Surface | Used for |
+|---|---|
+| Public REST API `/apis/v1/rest/...`, `/apis/v2/rest/...` | projects and lifecycle, workflows, flows (export / import / delete), webhooks, triggers, monitoring, alert rules, parameters, variables, vault, schedules, reference data, certificates, packages, connections, accounts, Git accounts |
+| Control plane `/apis/v1/rest/control-plane/runtimes/...` | runtimes, their configuration assets and manifests, security stores |
+| Tenant external routes `/integration/rest/external/...`, `/integration/restv2/...`, `/integration/rest/api/v1/...` | listing every flow, creating Develop-Anywhere flows and reading them back as FSL, invoking flow services and project REST APIs, project versions, flow-service log export |
+
+Header `X-INSTANCE-API-KEY`, key generated in the IBM SaaS Console > the
+subscription's account > instance > tab "API Keys" > Generate key. A *personal*
+key has its user's roles; a *service ID* key can only run flows/workflows (no
+create/update/delete). The key is shown once. Basic auth with an IBMid is
+refused ("MSCP Bearer Token is invalid"). Never ask the user to paste the key
+in the chat: it lives in a file (`WM_SAAS_API_KEY_FILE`, mode 600).
+
+Configuration: `WM_SAAS_URL`, `WM_SAAS_API_KEY` or `WM_SAAS_API_KEY_FILE`
+(bare key or `WM_SAAS_API_KEY=...` / `WM_SAAS_URL=...` lines),
+`WM_SAAS_TIMEOUT` (default 60 s), `WM_SAAS_NAME`; or a
+`"saas": {"<name>": {"url", "api_key_file"}}` section in the `WM_CONFIG` file.
+Start with `saas_status`.
+
+Identifiers: the public API takes the project **name** (`saas_project_list`),
+workflows by **uid** (`saas_workflow_list`; activate / deactivate / get also
+accept the name), flow services by **name**; an execution is called `run_id`,
+`execution_id` or `bill_uid` (`vbid...`) depending on the route -- it is the
+same value. v1 answers are wrapped in `output` (the tools unwrap it), v2 answers
+are bare. Some failures come back as HTTP 200 with
+`{"integration":{"message":{"code":-1,...}}}`: the tools report them as errors.
+
+## 2. Two kinds of flows
+
+| | flow_service | deploy_anywhere |
+|---|---|---|
+| Namespace | `fld_<tenant>_stage00.projects.<project uid>.integrations:<name>` | `project.<project>.integrations:<name>` (IS package `<Project>Project`) |
+| Listed by | `saas_flow_list`, `saas_project_assets`, `saas_listener_list` | `saas_flow_list` only |
+| Created by | the console only (gap, still true 2026-11-28), or `saas_flow_import` of an export | `saas_flow_create` / `saas_flow_migrate_from_is` / `saas_flow_create_from_fsl` (API key, *verified*) |
+| Read back | `saas_flow_export` (zip with flow.xml), `saas_flow_signature` | `saas_flow_fsl_get` (FSL text), `saas_flow_signature` (*verified*) |
+| Executed from outside | `saas_flow_invoke` once "Invoke over HTTP" is on (console switch, gap) | `saas_flow_execute` on the Cloud Designtime or a runtime (API key, *verified*) |
+| Delete | `saas_flow_delete` (public API) | `saas_flow_delete` (IDE route, project uid; served since 2026-11, *verified*) |
+
+From FSL text (API key only): `saas_fsl_validate` (tenant grammar, errors with line / column), then `saas_flow_create_from_fsl` (validate, `fsl/convert`, create, FSL read-back). Use the dialect `saas_flow_fsl_get` returns: start from a read-back when unsure.
+
+`saas_flow_invoke` POSTs the input JSON to
+`/integration/rest/external/integration/run/development/<project uid>/<flow>`
+and returns the pipeline. The public `POST /apis/v1/rest/projects/{p}/flows/{f}/run`
+**ignores its body** (the flow runs with no input): never use it for flows with inputs.
+Failed executions: `saas_flow_restart` (v2) and `saas_flow_logs_download` (one CSV
+line per execution with status, channel, duration; filters by project name or
+uid, flow names, statuses; *verified*).
+
+## 3. Migrating a flow service from an Integration Server
+
+1. `saas_project_create` (or pick a project with `saas_project_list`).
+2. Create the document types / other services the flow uses (the migration
+   reports them: `source.document_types_used`, `warnings`).
+3. `saas_flow_migrate_from_is(service, project, kind=deploy_anywhere)`, then
+   `saas_flow_fsl_get` to review the result.
+4. `saas_flow_compare_with_is(service, project, inputs=[...])`: runs every
+   input on the IS and on SaaS (`saas_flow_execute` for a deploy-anywhere flow,
+   the HTTP invocation for a flow service) and diffs the output signature
+   fields. Do not declare a migration done before it reports all cases identical.
+
+The tree read with `node_get` is adapted for the cloud flow editor (reported in `fixes`):
+- INVOKE of a built-in service gets the catalog label (`String` for
+  `pub.string:*`, `Flow` for `pub.flow:*`...) and editor hints with
+  `xmlMapsetSupported`. Without the label the console shows "associated action
+  is not chosen"; without the hints a MAPSET of the INVOKE input is silently
+  not applied on flow services.
+- IS 12.1 `IF/ELSEIF/ELSE` (sibling SEQUENCEs with `form`/`condition`) becomes
+  the editor's model: a `BRANCH` labelled `IF` with `evaluate-labels`, arms
+  labelled with their condition, `$default` for ELSE.
+- Every control step gets `node_hints`; a flow service with a step lacking
+  them breaks the whole project export (`elementNodeHints is null`).
+- `%$null%` (a variable literally named "$null", written by the IS FSL
+  compiler for `$null`) becomes the keyword `$null`.
+- MAP design-time signatures (IS XML strings) and the MAPSET `type` record are dropped.
+
+## 4. Workflows, webhooks, triggers, monitoring (*verified* 2026-10-16)
+
+- `saas_workflow_list` (v2), `saas_workflow_get`, `saas_workflow_create` (blank),
+  `saas_workflow_set_enabled`, `saas_workflow_retry_settings`, `saas_workflow_export`
+  / `saas_workflow_import` (without `overwrite=true` a same-named workflow is
+  duplicated), `saas_workflow_delete`. A blank workflow cannot be run or
+  exported ("contains errors") until it is designed in the console.
+- `saas_workflow_run` is asynchronous (run_id) -> `saas_workflow_run_status`,
+  `saas_workflow_execution_logs` (steps), `saas_workflow_execution_payload`,
+  `saas_workflow_restart` (failed / stopped / timed-out executions, only when
+  Restart was enabled in the workflow's execution settings).
+- `saas_webhook_list` / `saas_webhook_set_auth` (none, login, token) /
+  `saas_webhook_regenerate` (old URL dies); `saas_trigger_list` /
+  `saas_trigger_delete` (refused while a workflow version uses the trigger).
+- `saas_monitor_summary` (workflow executions of the whole tenant, max 150 per
+  call, UTC dates; the bill_uid feeds `saas_monitor_execution_log`),
+  `saas_monitor_logs_download` (CSV / JSON, filters by project uids; an empty
+  period answers 204 and writes nothing), `saas_audit_logs_download` (who changed
+  what; the file is plain CSV / JSON).
+- Alert rules: `saas_alert_rule_list / _set / _delete / _set_enabled` with
+  `rule_type` workflow or flow. A rule needs at least one recipient and starts
+  **inactive**: activate it with `saas_alert_rule_set_enabled`.
+
+## 5. Project lifecycle and configuration
+
+- Projects: create (visibility, fixed uid, external Git), get (with
+  collaborators), update, delete (`force=true` sends the confirmation the
+  tenant asks for), `saas_project_share` / `saas_project_revoke` /
+  `saas_project_transfer`, `saas_project_version_create` (external-Git
+  projects), `saas_project_migrate_repo`.
+- Publish / deploy: `saas_project_publish` (snapshot of the assets to a version,
+  in this tenant or to another tenant given its URL + API key; `force` for a
+  higher -> lower product version) then `saas_project_deploy(version,
+  configurations)`; `saas_project_export` / `saas_project_import` (zip, with
+  visibility, configurations document, `new_version`, `force`). Secrets never
+  travel: set passwords again after an import.
+- Configuration: `saas_param_*` (parameters), `saas_project_variable_*`
+  (variables of flow services and connections; `_sync` answered 404 on the test
+  tenant), `saas_vault_*` (tenant-level items; `saas_vault_sync` pushes an
+  item to the bound project variables), `saas_schedule_*` (flow service
+  schedules: list, set, delete, status / pause / resume), `saas_refdata_*`
+  (CSV lookup tables, *verified*), `saas_certificate_list / _delete`,
+  `saas_package_*` (custom packages of deploy-anywhere projects),
+  `saas_project_config_export / _import` (one JSON document: packages,
+  variables, connections, certificates, schedules, alert rules, Git accounts).
+- Connector accounts: `saas_account_list` (workflow side: accounts.connections /
+  accounts.auths + the configs that use them), `saas_account_delete`,
+  `saas_account_config_update` (repoint a step to another account);
+  flow-service and deploy-anywhere connections: `saas_connection_list / _get /
+  _set / _delete` (the JSON shape is connector specific: copy a similar one).
+
+## 6. REST APIs and events with the API key
+
+- `saas_listener_list` returns the project's assets listing: adapter listeners
+  (provider / adapter ids, state, last error), messaging subscribers, REST and
+  SOAP API names, flows, workflows.
+- `saas_rest_api_list` (REST or SOAP APIs of a project, `GET .../apis?type=`,
+  *verified*), `saas_rest_api_swagger` (the Swagger document of a published API,
+  *verified*), `saas_rest_api_invoke` (a **public** cloud REST API,
+  `<method> /integration/restv2/development/<uid>/<api><path>`). Defining a REST
+  API or switching it public, listeners' states and messaging destinations /
+  subscribers / triggers remain console-only: see `SAAS_API_GAP.md`.
+- Ingresses and client applications have public bulk routes
+  (`/apis/v1/rest/configurations/clientApplications[/ingresses|/manage-credentials]`,
+  `/apis/v1/rest/dada/services`, `POST /apis/v2/rest/projects/{p}/sync`) wrapped by
+  `saas_client_application_list / _set / _delete / _credentials`,
+  `saas_ingress_list / _set / _delete`, `saas_dada_service_list` and
+  `saas_project_sync`. The test tenant (2026-10-16) answers them with its
+  backend's 404 (IC_1118 / ORIGIN_4003): the API layer has the routes, the
+  backend behind them is not deployed yet; the tools say so.
+
+## 7. Hybrid control plane
+
+- Runtimes: `saas_runtime_list / _get / _register / _pair / _update / _enable /
+  _disable / _ping / _deregister / _replica_delete`, manifest
+  (`_manifest_download / _manifest_upload / _variables_get / _variables_set`),
+  configuration assets (`_config_list / _config_get / _config_set / _config_sync`,
+  `_jms_state`): extended settings, global variables, JNDI and JMS aliases are
+  authored on the Cloud Designtime (`runtime="default"`), overridden per
+  self-managed runtime (`mode=override`), then pushed with `sync`.
+- Security stores (*list verified*): `saas_runtime_store_list / _create /
+  _upload (JKS or PKCS12, identify = keystore, trust = truststore, inspect_only
+  to list aliases) / _entry (download) / _entry_delete / _set_default /
+  _delete`. Runtimes reference the default store as `DEFAULT_IS_KEYSTORE` /
+  `DEFAULT_IS_TRUSTSTORE`; restart them (console) after a change.
+- Deploy anywhere: the API key creates and executes the flows, reads them back
+  as FSL and manages the project's connections and packages; `saas_project_sync`
+  and the ingress tools wait for the tenant backend (see above); mapping
+  runtimes to a project, virtual runtimes and restarting a runtime are
+  console-only (gap). `saas_project_deploy` with a configurations document is
+  the API-key path that applies a published version to an environment.
+- Ingresses: an HTTPS (443) entry point through which an external client
+  application reaches one deploy-anywhere asset on one or more runtimes
+  (`https://<host>:443/rad/project.<project>.rad:<Api>/<resource>`, Basic
+  auth, credentials shown once). Console only; the model is described in
+  `SAAS_API_GAP.md` for the R&D request.
+
+## 8. Verified platform behaviours and pitfalls
+
+- **Double quotes in branch labels** (root cause found 2026-10-08): the tenant
+  writes a deploy-anywhere flow's labels into the generated flow.xml WITHOUT
+  escaping them (`<SEQUENCE NAME="%x% == "a"">`), so the expression is cut at the
+  first `"` (or `<`: `%n% < 3` reads back as `%n% `) and the arm never matches,
+  on the Cloud Designtime and on every runtime the project is synced to; the
+  FSL read-back (`saas_flow_fsl_get`) shows the truncated label. Single-quoted
+  literals (`%x% == 'a'`), regexes (`%x% = /^a$/`) and flipped comparisons
+  (`3 > %n%`) are read the same way by IS and survive: the migration/creation
+  tools write them (fixes list the rewrites; a label still holding `"`, `<` or
+  `&` is a warning). Flow services are not affected.
+- **No "switch" BRANCH in the cloud editor**: a BRANCH on a switch value, or a
+  label-expression BRANCH not labelled "IF", shows up as a Branch of
+  unconfigured sequences. The tools rewrite both as the editor's IF / ELSE IF /
+  ELSE (`%var% == 'L'`, `$null`, regex labels; `$default` = ELSE, moved last;
+  an empty ELSE dropped; non-SEQUENCE arms wrapped).
+- Exports (`saas_project_export`, `saas_flow_export`, `saas_workflow_export`)
+  are zips holding an inner package zip plus `sig.txt`/`cert.txt` (RSA-SHA512
+  signature by IBM): they can be read, not edited and re-imported. The project
+  export includes both kinds of flows (`deploy-flows.zip`, `deploy-dadaAssets.zip`)
+  as IS packages (`flow.xml`, `node.ndf`): the way to read a flow service back.
+- The OpenAPI documents published on developers.webmethods.io (Projects,
+  Runtimes, Tenant Configuration, Monitoring 12.0.0) differ from the tenant in
+  places: the single project-variable read is GET (not POST), the variables
+  sync route answers 404, the flow-service log export takes query parameters
+  (not the documented JSON body on a GET). The tools follow the tenant.
+- Deploy-anywhere execution goes through `POST /integration/rest/api/edge/flow/execute/<uid>/<flow>`
+  (JSON or XML input, optional `agentGroup` / `agentID` for a runtime; the
+  project must be given by uid). The routes IBM's IDE tooling targets under
+  `/integration/rest/external/v1/ut-flow/edge/flow/...` are not all served by
+  this tenant version: execute 404 there (use the route above). Since 2026-11
+  delete works (project uid) and `fsl/convert` converts the tenant's own FSL;
+  the FSL read-back needs the project NAME (saas_flow_fsl_get handles both).
+  Creating a CLASSIC flow service with the API key is still impossible. Flow-service exports are IBM-signed:
+  a modified or unsigned package is refused by `flow-import`.
+- `saas_runtime_get runtime=default` needs an admin role (403 otherwise);
+  `saas_runtime_list` works for all.
+- A runtime can be **Ready but disabled** (`enabled: 0`, seen after a container
+  restart): console syncs fail with "Deploy to Edge Runtime failed: An error
+  occurred while processing the admin request" and nothing reaches it.
+  `saas_runtime_get` / `saas_runtime_list` flag it (`warning`,
+  `disabled_runtimes`); fix with `saas_runtime_enable`.
+- Registering a runtime (`saas_runtime_register`) returns the pairing env
+  (`SAG_IS_CLOUD_REGISTER_URL/TOKEN`, `SAG_IS_EDGE_CLOUD_ALIAS`) to start an
+  IS container with; the token is single use and expires (default 15 min).
+
+## 9. Anything else
+
+`saas_api_call(method, path, query?, body?)` reaches any `/apis/...` or
+`/integration/rest/external/...` path with the API key. Endpoints seen in the
+official OpenAPI documents and not wrapped by a tool: recipes, themes, users
+and roles (`/apis/v1/rest/users`, `/roles`, `/assign-roles`).
+"#;
+
+const MSR_RUNTIME_OPS_REF: &str = r##"# MSR 12.1 Runtime Operations, Containerisation & WmStreaming (verified on 12.1.0.0)
+
+## Installing and patching MSR 12.1 (wm-installer-mcp / wm-sum-mcp)
+- The MSC product closure does NOT include WmFlatFile: add product `WFF` explicitly.
+- 12.1 GA + JDBC Adapter 10.3 GA fails at package load (`ART.114.11`, caused by
+  `java.lang.NoClassDefFoundError: javax/xml/bind/JAXBException` in WmJDBCAdapterPackageListener.postload).
+  WmFlatFile GA fails with ClassNotFound `com.softwareag.g11n.io.charset.wmCharset`.
+  Both are fixed by the fixes (IS Core 12.1 Fix 3, JDBC Adapter 10.3 Fix 26, Flat File 10.7 Fix 20,
+  Shared Libraries fixes) — apply all fixes before using the server.
+- Native `fixes_available` only lists a subset (FlatFile); drive the real Update Manager with
+  `fix_script_generate` (action install_from_empower) + `fix_run`. `fixes: []` produces
+  "Empty selectedFixes found in the silent script file" (exit 255): use `fixes: ["spro:all"]`.
+
+## Containerising (is_container.sh) and externalised configuration
+- `IntegrationServer/bin/is_container.sh createDockerfile` then `docker build -f Dockerfile_IS`.
+  SAG_HOME in the image is `/opt/webmethods`, user 1724, group 0.
+- `SAG_IS_CONFIG_PROPERTIES=<file>` loads MSR configuration variables at startup
+  (log: `logs/configurationvariables.log`). Values support `$env{VAR}`.
+- Get the exact keys from the running server: `GET /invoke/wm.server.configurationvariables/getTemplate`
+  (text/plain properties). Examples:
+  - `globalvariable.NAME.value=...`, `globalvariable.NAME.isSecure=true` (stored in passman as `gvhandle.NAME`)
+  - `artConnection.<Pkg>.<folder.path>.<conn>.connectionEnabled=true`,
+    `...connectionSettings.serverName|portNumber|databaseName|user|password`
+  - `streamingAlias.<Pkg>.wm_default..eda..alias\:<alias>.host=...` (dots doubled, colon escaped)
+- Package-level passwords (adapter connection, streaming alias) do not decrypt on a new container
+  (different master password): set them through configuration variables (e.g. the
+  `artConnection...password=$env{DB_PASSWORD}` key), otherwise the connection fails
+  ("SCRAM-based authentication, but no password was provided").
+
+## WmStreaming (Kafka) in 12.1
+- Ships kafka-clients 3.9.2 (+lz4, snappy): no extra jars needed.
+- Alias config lives in `<pkg>/config/streaming.cnf` (aliases + event specifications).
+- After a container (re)start the alias is often `STOPPED` (the broker started later / config
+  variables processed): disable + enable it. Durable fix: package startup service that schedules a
+  one-time task (`pub.scheduler:addOneTimeTask`, needs `date` yyyy/MM/dd and `time` HH:mm:ss) running a
+  flow that loops `wm.server.streaming:disableConnectionAlias` / `enableConnectionAlias` /
+  `testConnectionAlias` inside a RETRY (12 x 10 s). Do not block in the startup service itself.
+- `pub.streaming:send` on a stopped alias: `[ISS.0179.9997] Cannot send events. Connection alias ... is not running`.
+- Admin services (WmRoot `wm.server.streaming:*`): getConnectionAliasReport, enable/disable/test/
+  create/update/deleteConnectionAlias, createTrigger, updateTrigger, deleteTrigger, enableTriggers,
+  disableTriggers, suspendTriggers, waitForTrigger, getTriggerReport, createEventSource(Flat),
+  deleteEventSource, forward, refreshTriggerServiceSignatures.
+- `sendEvents` is declared but has NO Java method on 12.1: "[ISS.0026.9102] Service
+  'wm.server.streaming:sendEvents' is not operational". Publish test events with `forward`
+  (eventSourceName = qualified spec, connectionAliasName = qualified alias, destinationName = topic,
+  destinationType TOPIC, events = [{key, value}]) -- what the `streaming_send_events` tool does.
+- Many of these answer **HTTP 200 with `success: "false"`** and the reason in `message` (alias
+  create/enable/disable/delete/test, event spec create/delete); createEventSourceFlat/deleteEventSource
+  raise real errors with `directCall=true`. The streaming_* tools turn `success=false` into errors.
+  `suspendTriggers` swallows its exceptions entirely ("Event trigger(s) suspended" either way):
+  `streaming_trigger_suspend` reads the state back.
+- Names: an alias is the node `wm_default.eda.alias:<alias>`. Triggers reference it SHORT
+  (`aliasName: "MyPkg_kafka"`), event specifications and `deleteConnectionAlias` need the qualified
+  name (enable/disable accept the short one). Event specifications must be qualified
+  `namespace:name` (`validateEventSpecificationName`); `wm_default.eda.eventspec:<name>` is the
+  default namespace the tools add to a bare name.
+- `createEventSourceFlat` keys: `create_referenceId` (qualified), `eventSpecPackage`,
+  `create_aliasName` (qualified), `destinationName` (topic), `destinationType` = `TOPIC`,
+  `keyType`/`valueType` (+ `_charset`, `_documentType`); `deleteEventSource` reads `delete_referenceId`.
+  With `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false` the topic must exist first.
+- `enableTriggers` / `disableTriggers` / `suspendTriggers` take `triggerNameList` (string list),
+  NOT `name` (sending `name` gives "[ISS.0179.9005] Missing required parameter: triggerNameList"; the
+  streaming_trigger_enable/disable/suspend tools send `triggerNameList` since this was found).
+
+### Creating a streaming trigger without Designer (`wm.server.streaming:createTrigger`)
+Use the `streaming_trigger_create` tool (checks the event spec and alias first, verifies the generated
+service, wires an optional handler, enables and waits). The raw payload it sends:
+```json
+{"triggerName": "my.folder:myTrigger", "packageName": "MyPkg",
+ "trigger": {
+   "aliasName": "MyPkg_kafka", "enabled": "false",
+   "source": [{"label": "raw", "referenceId": "wm_default.eda.eventspec:myEventSpec"}],
+   "process": [{"processId": "p1"}],
+   "target": {"type": "INVOKE_SERVICE",
+              "parameters": {"nameValue": [{"name": "serviceName", "value": "my.folder.myTrigger_:raw_target"}]}}
+ }}
+```
+- **`target` goes at the TRIGGER level** (NSStreamingTrigger.setFromData reads it there only). Nested in
+  `process[]` it is dropped WITHOUT error: the trigger is created disabled, `validate()` skips disabled
+  triggers, no service is generated, and enabling later fails with "[ISS.0179.9201] Trigger must contain an
+  'Invoke' or 'Forward' step". (Verified 2026-11-26; an earlier note placed it in process.)
+- `process` is mandatory ("[ISS.0179.9200] The trigger is missing required parameter: process definition").
+- Target types (TargetConfig.OperationType): `INVOKE_SERVICE`, `FORWARD_TO_TOPIC`.
+- Intermediate types include `FILTER`, `TRANSFORM`, `CALCULATE`, `COLLECT` (classes in common/lib/wm-isclient.jar,
+  package com.wm.streamprocessing.operations); `window.type` defaults to `SINGLE_EVENT`.
+- The server GENERATES the invoked service `<folder>.<triggerName>_:<label>_target` (createAssets; the
+  serviceName you pass is replaced, it need not exist). Its input for SINGLE_EVENT:
+  `<label> { header { timestamp, eventId } (objects), key (string), value (string) }`.
+  Put your logic in that generated service, or make it INVOKE yours (`handler_service` of the tool).
+- Defaults written to node.ndf: commitMode CLIENT_ASYNC, min/maxConsumers 1, pollingInterval 5 s,
+  pollingRequestSize 100, onDisconnect ROLLBACK, failureAction NONE.
+- The trigger is stored as `ns/<folder>/<name>/node.ndf` with node_type `webMethods/trigger`, trigger_type `streaming-trigger`.
+- Kafka client id / consumer group: `<alias clientId>_<trigger folder with _>__<trigger name>`
+  (e.g. `wmmcp-devtest_wmmcpdevtest_streaming__devtestTrigger`): one consumer group per trigger, so two
+  triggers on the same event spec each receive every event. Route inside the handler.
+- Right after createTrigger + package reload, the first event can be processed twice (a consumer hit
+  "[ISS.0179.9997] Cannot send events. Connection alias ..." while the alias was re-registered and the
+  offset was not committed): make handlers idempotent.
+
+### Reading and updating a trigger
+- `getTriggerReport` answers `{triggerData}` for `triggerName` (absent when unknown) and
+  `{triggerDataList}` without it. Per consumer: `triggerConsumers[].consumerTotalEvents`,
+  `consumerErrorEvents`; state in `trigger.triggerRuntimeData.state` (ENABLED / DISABLED / SUSPENDED).
+- `updateTrigger` runs `setFromData` on what it receives -- every absent field takes its default
+  (consumers 1, polling 5 s, trigger_type `broker-trigger` when the top-level key is missing, a NEW
+  `uniqueId`) -- and stores the whole pipeline as the node.ndf. Send the COMPLETE report entry
+  (node_type, node_nsName, node_pkg, trigger_type, trigger{...} minus the runtime/display fields) plus
+  `triggerName` / `packageName`: `streaming_trigger_update` does that and reads the result back.
+- `uniqueId` is the Base64 digest of the trigger name. createTrigger leaves it empty (init runs before
+  the name is set); the first update fills it. It does not drive the consumer group.
+- `deleteTrigger` leaves the generated `_target` service in place (streaming_trigger_delete lists it).
+
+## Flow semantics observed
+- An INVOKE's input-map `mset("/status", ...)` writes into the shared pipeline: calling a logging service
+  with an input named like one of your variables (e.g. `status`) overwrites it — and the output-map
+  `mdel` then removes your variable. Use distinct names (httpStatus) or scope.
+- Transformers inside one MAP step run in an undefined order: a transformer that consumes the output of
+  another in the same MAP may see nothing ("Missing Parameter: num1"). Chain dependent computations in
+  separate MAP steps.
+- `pub.client:http` output: `header { lines, status, statusMessage }`, `body { bytes|stream }`.
+- `pub.date:incrementDate` returns `endDate` (not `value`).
+- `pub.flow:setResponseCode` input is `responseCode`.
+- `pub.client:http` THROWS `com.wm.net.NetException: [ISC.0064.9324] Server Error: 503 Service Unavailable`
+  on a 503 response (and on connection errors), while 200/404/500 come back as `header.status`. Wrap it
+  in TRY/CATCH and map the failure to a status if you implement retries on 5xx.
+- In a RETRY (REPEAT) step, `$retries` is ABSENT on the first iteration (present from the second one,
+  = number of retries so far). `pub.math:addInts` on it fails with "[ISS.0086.9249] Missing Parameter: num1"
+  and silently consumes an iteration. Default it in a separate MAP first.
+- Journal/audit rows written through a LOCAL_TRANSACTION JDBC connection inside a flow that later fails
+  (e.g. each failed RETRY iteration) are rolled back: log through a second NO_TRANSACTION connection
+  (confirms the "Transactions (verified)" note of adapter-service-reference).
+
+## HTTP RAD / admin console notes
+- MSR 12.1 root URL `/` is the new admin UI (WmAdmin, form login, `#/integration/dashboard/overview`);
+  basic auth is not enough for screenshots of it — fill the login form. Legacy pages (`/WmRoot/*.dsp`) still exist.
+- Files under `<package>/pub/` are served at `http://host:5555/<Package>/<file>` (same session/basic auth),
+  which makes a package-embedded monitoring page (HTML + fetch to `/invoke/<ns>/<svc>` with JSON body) trivial.
+
+## JDBC Adapter patterns verified on 12.1 (batch use case)
+- Runtime connection override works for custom-SQL services: map a pipeline string `$connectionName`
+  (e.g. `acme.connections:crmFR`, read from configuration per country) into the INVOKE of the
+  adapter service. One adapter service, one connection per country/tenant.
+- Passing a whole result set between two databases without doc types: on the source connection,
+  `SELECT COALESCE(json_agg(q)::text,'[]') AS rows_json FROM (<query>) q` (one VARCHAR output); on the target,
+  `jsonb_array_elements(CAST(? AS jsonb)) WITH ORDINALITY` consumes it. Keeps the adapter signature to 1 field.
+- A fixed-width file rendered by SQL from a layout TABLE (record_type, start, len, align, source_key, const)
+  with rpad/lpad + string_agg(... ORDER BY start_pos) gives byte-exact output and makes the layout data
+  (editable without redeploy); compute `sha256(convert_to(content,'UTF8'))` in the same query for evidence.
+- `WITH i AS (INSERT ... RETURNING id) SELECT id::text FROM i` works as a custom-SQL "select" with outputs.
+- Custom SQL text must not contain `?` in comments: every `?` is a bind parameter. Strip `--` comments.
+- Positional `?` order is textual order in the statement (a `?` in the SELECT list of a CTE counts first).
+- Pitfall (again): an INVOKE of a logging service whose input is `status` overwrites the caller's `status`;
+  keep business state in a distinct name (`runStatus`) and copy it to the output at the very end.
+
+## Service properties and audit (verified by decompiling IS 12.1)
+- `wm.server.ns:getNode` is a reduced view (no stateless, caching, retry, allowedHTTPMethods, circuit
+  breaker...). The complete node.ndf comes from `wm.server.ns:exportNode` (`zipdata`: base64 zip);
+  the `node_get` tool adds it for services as `stored_properties` (runtime properties + audit summary).
+- putNode on an existing service resets absent audit settings and ignores runtime properties; a partial
+  flow service erases the flow. See `wm://docs/putnode-examples` ("What putNode does to an existing
+  service"): put_node preserves and applies them for you.
+- `wm.server.services:serviceInfoSet` writes stateless (`stateless`), caching (`cacheOn`, `cacheExpire`),
+  prefetch (`prefetchOn`, `prefetchLevel`), retry (`retryMax`, `retryInterval`), `allowedHTTPMethods`,
+  `svcInvkURLAlias`, `check_internal_acls`, ACLs. It RESETS cacheOn, prefetchOn, allowedHTTPMethods,
+  svcInvkURLAlias, universalName, icontext_policy, xml_format when absent, and always attaches a
+  (disabled) concurrency-limit record. Its `audit_level` is the legacy setting, not Designer's Audit.
+- Audit (Designer Properties > Audit) lives in node.ndf: `auditoption` "0" Never, **"1" Always**,
+  "2" When top-level service only (call-stack depth 1: a service invoked by another flow is NOT
+  audited). `auditsettings`: `document_data` ("0" never, "1" on error, "2" always include the pipeline),
+  `startExecution`, `stopExecution`, `onError` -- strings, in exactly that order (read with a
+  forward-only cursor). Service Logger level `perSvc` applies these; `brief`/`verbose` audit everything.
+- Tools: `service_audit_get` (per service + `e2e_traced`, plus the Service Logger level) and
+  `service_audit_set` (lot by list or package/folder, dry_run, full round trip with drift check).
+  Do NOT script audit with a hand-made partial putNode (it erases the flow).
+
+## Observability on MSR 12.1 (verified 2026-11-26)
+
+### Technical view: OTLP traces with the IBM E2E Monitoring agent
+- Install: wm-installer-mcp `native_install` products `UHAIsOnpremise`, `UHAIs` (4 products, 48 MB) ->
+  `<SAG>/E2EMonitoring/agent/` (uha-apm-agent.jar + plugins + config). It is a `-javaagent`, not an IS
+  package: `JAVA_CUSTOM_OPTS=-javaagent:/opt/webmethods/E2EMonitoring/agent/uha-apm-agent.jar`.
+- Export to any OTLP collector (no webMethods SaaS): env vars read by agent.config
+  `SW_AGENT_COLLECTOR_ESTABLISH_CLOUD_COMMUNICATION=false`, `SW_AGENT_EXTERNAL_ESTABLISH_COMMUNICATION=true`,
+  `SW_AGENT_OTEL_ENDPOINT=http://<collector>:4318/v1/traces` (OTLP/HTTP protobuf only, not gRPC 4317),
+  `SW_AGENT_OTEL_HEADERS=Content-Type#application/x-protobuf`,
+  `SW_AGENT_OTEL_RESOURCE_ATTRIBUTES=service.name#x,service.namespace#y` (`#` separates key and value),
+  `SW_AGENT_TRACE_TRANSFER_INTERVAL=5000` (default 180000 ms), `SW_AGENT_NAME`.
+- **`SW_AGENT_EXTERNAL_SUPPORT_LONG_ID` must stay `false`**: with cloud off and external on, `true` makes
+  `AgentCoreUtils.isDualChannelOrSingleChannelCommunication()` false, the OTLP channel is never
+  connected, yet the log says "Rest channel initialized succesfully"; then "N trace segments have been
+  abandoned ... no available channel".
+- **A service is traced only if its auditoption is `1` (Always) AND start, stop and error auditing are
+  all on** (`CustomTracingConditionCheck`, GLOBAL_OR_LOCAL: `getAuditOption()==1 &&
+  AuditSettings.isCompleteAuditEnabled()`). `auditoption=2` (top-level only) is NOT traced.
+  `service_audit_set` with its defaults sets exactly that; Service Logger stays at `perSvc`.
+  Spans are built from audit events: children of an audited service become child spans.
+- Entry points: `config/apm-trace-include-plugin.config` `trace.include_path` defaults to
+  `/wm-cloud/**,/gateway/**,/ws/**`; add `/rad/**,/invoke/**,/restv2/**`.
+- Benign at startup: `OtlpHttpChannelManager: Error while updating pass fields ... externalConfig is
+  null`; `ContextCarrier: Error in serialize` NPE on outbound HTTP spans.
+- Debug: `SW_LOGGING_LEVEL=DEBUG`, log in `E2EMonitoring/agent/logs/e2eagent.log`
+  ("isIncludeService : <svc>:true|false", "[SPAN][LOCAL_CLOSED]").
+- Do not audit read-only services polled by UIs: each refresh becomes a root trace.
+
+### Metrics
+- MSR serves Prometheus text on `GET /metrics` (basic auth): ~600 series `sag_is_*` (JVM, threads, HTTP,
+  per-service `sag_is_service_requests_total`, `..._number_errors`, `..._requests_avg_exec_millis`, all gauges).
+- Samples carry MSR's own timestamps, refreshed less often than a 15 s scrape: use `delta(...[5m])`, not `[1m]`.
+- The `service` label case differs between metrics (`acme.x:y` vs `ACME.X:Y`): use `=~"(?i)..."`.
+- Through OTel collector prometheus receiver + prometheusremotewrite, counters get a `_total` suffix.
+
+### Business view: DSP pages in the package
+- `pub/*.dsp` served at `/<Package>/<page>.dsp`; verified tags: `%invoke svc%...%onerror%...%endinvoke%`,
+  `%scope doc%`, `%loop list%`, `%ifvar x equals('V')%...%endif%`, `%value x encode(html)%`. Form/query
+  fields arrive at the top of the pipeline (POST works; use POST for actions so a meta refresh never
+  replays them). JDBC adapter output in DSP: `%scope <svc>Output%%loop results%`.
+
+## Configuration variables reference (config_variables_get)
+- `getTemplate` can be INCOMPLETE without failing: server.log then shows `[ISS.0058.0003E] Error occurred
+  when generating configuration variables template ... isstreamingaliasspec.streamingAliasSpec.wm_default.eda.alias.<alias>:
+  Cannot read the array length because "subjects" is null` -- the alias keys are present, its
+  event-specification keys are not. Check `server_log` before trusting a missing key.
+- `kind=template` = `getTemplate` (every accepted key, current values, IS masks its known passwords),
+  `kind=applied` = `getAppliedTemplate` (what SAG_IS_CONFIG_PROPERTIES loaded), `kind=variables` =
+  `getVariablesMap`: the environment variables the file references, RESOLVED -- passwords in clear.
+  The tool masks values under password/secret/token/key-like names; never call the raw service into a
+  conversation.
+
+## Tool names that differ from the IS services
+- `node_delete` / `node_get` take `name` (also accepted: `node_name`, `node_nsName`).
+- Reload a package with `package_reload` (never on packages you do not own: it restarts their
+  triggers and aliases).
+"##;

@@ -17,3 +17,9 @@ Thumbs.db
 
 # Decompiler tool (not part of the project)
 cfr.jar
+
+# Python
+__pycache__/
+
+# Local export of the API gap report
+SAAS_API_GAP.pdf

@@ -1,6 +1,6 @@
 # wm-mcp-server
 
-MCP server for [webMethods Integration Server](https://www.ibm.com/docs/en/webmethods-integration/wm-integration-server/11.1.0) — 345 tools replacing Designer for development and administration.
+MCP server for [webMethods Integration Server](https://www.ibm.com/docs/en/webmethods-integration/wm-integration-server/11.1.0) — 493 tools: IS development and administration replacing Designer, plus IBM webMethods Hybrid Integration (SaaS) tenants.
 
 ## Quick Start
 

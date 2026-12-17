@@ -1,0 +1,10 @@
+# cargo audit (CI and release workflows run it from the repository root).
+[advisories]
+ignore = [
+    # rmcp: unbounded response body buffering in Streamable HTTP *clients*.
+    # wm-mcp-server only enables rmcp's server features (server, transport-io,
+    # transport-streamable-http-server); the client transport is not compiled.
+    # The fix only exists in rmcp 3.9, a breaking API migration: drop this
+    # entry when moving to rmcp >= 3.9.
+    "RUSTSEC-2026-0462",
+]
