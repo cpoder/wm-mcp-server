@@ -209,4 +209,5 @@ jobs:
           curl -sSfL -o /dev/null -w "%{http_code}" "$URL"
 
       - name: Publish to npm
-        run: cd npm && npm publish --access public
+        # verbose: npm only logs why an OIDC exchange was refused at this level.
+        run: cd npm && npm publish --access public --loglevel verbose
