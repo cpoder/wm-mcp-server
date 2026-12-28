@@ -1894,7 +1894,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wm-mcp-server"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "anyhow",
  "axum",
