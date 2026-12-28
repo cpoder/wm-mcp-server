@@ -12,6 +12,7 @@ admin services answer HTTP 200 when they fail.
 | `test_deps.py` | ns_dep_* (dependents, references, unresolved incl. global/pipeline variables, search, refactor), node_delete on folders |
 | `test_java.py` | java_service_create / java_service_get (compile, imports and shared code, javac errors and rollback, broken siblings), put_node creating Java services, locks |
 | `test_scheduler.py` | scheduler_task_add / update: interval in seconds, runAsUser default, start-date keys and formats, read-back and first-run check |
+| `test_security.py` | service shells, users, groups, ACLs, account locking, JWT / SAML issuers, OAuth clients, remote servers, on servers that allow the administration services over HTTP and on those that restrict them |
 | `test_streaming.py` | Kafka connection, event source, streaming trigger create/update/delete, send events (skipped without Kafka settings) |
 | `test_pkgdel.py` | package tools on unknown packages, create/enable/disable/reload state, package_delete and lingering folders |
 
@@ -19,8 +20,10 @@ admin services answer HTTP 200 when they fail.
 
 Everything happens in the throwaway package `WmMcpDevTest` (root folder
 `wmmcpdevtest`), a Kafka alias `WmMcpDevTest_devtest` and the topic
-`wmmcp.devtest.events`; all of it is deleted at the end. Nothing else is
-written, global variables are only read, and only the locks the suites take
+`wmmcp.devtest.events`; all of it is deleted at the end. `test_security.py`
+adds a user, a group, an ACL, issuers, an OAuth client and a remote server named
+`zzmcp*`, deletes them, and changes the account locking settings for a moment
+before putting them back. Nothing else is written, global variables are only read, and only the locks the suites take
 themselves are released. Do not run them on a server where those names are in
 use.
 

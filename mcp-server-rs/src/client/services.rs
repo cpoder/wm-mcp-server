@@ -275,7 +275,8 @@ impl super::ISClient {
     }
 
     /// `wm.server.services:serviceAdd` with a service type (flow / java):
-    /// an empty service, without svc_subtype nor signature.
+    /// an empty service, without svc_subtype nor signature. The servers that
+    /// restrict it get the same shell through `makeNode`.
     pub(crate) async fn service_add(
         &self,
         package: &str,
@@ -303,8 +304,55 @@ impl super::ISClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        super::read_checked(r).await?;
-        Ok(json!({"status": "created", "service": service_path, "package": package}))
+        let status = match super::read_checked(r).await {
+            Err(e) if super::restricted::is_restricted(&e) => {
+                self.make_service_shell(package, service_path, svc_type)
+                    .await?
+            }
+            r => r.map(|_| "created")?,
+        };
+        Ok(json!({"status": status, "service": service_path, "package": package}))
+    }
+
+    /// An empty flow or java service through `wm.server.ns:makeNode`, which
+    /// is never restricted. Unlike a folder or a document type it needs its
+    /// type, subtype and, for a flow, the root of the flow (without them IS
+    /// throws a NullPointerException). Like serviceAdd, it creates the missing
+    /// folders and leaves an existing service as it is.
+    async fn make_service_shell(
+        &self,
+        package: &str,
+        service_path: &str,
+        svc_type: &str,
+    ) -> Result<&'static str, String> {
+        let mut node = json!({
+            "node_type": "service",
+            "node_nsName": service_path,
+            "node_pkg": package,
+            "svc_type": svc_type,
+            "svc_subtype": "default",
+            "svc_sigtype": "java 3.5",
+        });
+        if svc_type == "flow" {
+            node["flow"] =
+                json!({"type": "ROOT", "version": "3.0", "cleanup": "true", "nodes": []});
+        }
+        let mut made = self.invoke_post("wm.server.ns:makeNode", &node).await;
+        // [ISS.0085.9081] folder node "a.b" in path "a.b:c" doesnt exist
+        if let Err(e) = &made
+            && e.contains("ISS.0085.9081")
+        {
+            let folder = service_path.rsplit_once(':').map_or("", |(f, _)| f);
+            for (i, _) in folder.match_indices('.').chain([(folder.len(), "")]) {
+                self.folder_create(package, &folder[..i]).await?;
+            }
+            made = self.invoke_post("wm.server.ns:makeNode", &node).await;
+        }
+        match made {
+            Ok(_) => Ok("created"),
+            Err(e) if is_already_exists(&e) => Ok("exists"),
+            Err(e) => Err(e),
+        }
     }
 
     /// `wm.server.ns:makeNode` for folders (`interface`), document types
@@ -355,6 +403,9 @@ impl super::ISClient {
         if !status.is_success() {
             return Err(match super::is_error_details(&text) {
                 Some(mut d) => {
+                    if super::restricted::is_restricted(&text) {
+                        d["hint"] = json!(super::restricted::how_to_allow(service_path));
+                    }
                     d["httpStatus"] = json!(status.as_u16());
                     d["service"] = json!(service_path);
                     serde_json::to_string_pretty(&d).unwrap_or_default()

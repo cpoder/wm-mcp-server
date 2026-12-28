@@ -37,87 +37,38 @@ impl super::ISClient {
 
     // ── REST Admin helpers ────────────────────────────────────────────
 
-    pub(crate) async fn admin_get(&self, path: &str) -> Result<Value, String> {
-        let r = self
-            .client
-            .get(self.url(path))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        r.error_for_status_ref().map_err(|e| e.to_string())?;
-        let text = r.text().await.map_err(|e| e.to_string())?;
+    /// Send a call to the Administrator API. A refusal keeps the server's
+    /// reason (`[ISS.0030.xxxx] User zz not found.`), a 204 answers `ok`.
+    async fn admin_send(&self, req: reqwest::RequestBuilder) -> Result<Value, String> {
+        let r = req.send().await.map_err(|e| e.to_string())?;
+        let text = super::read_checked(r).await?;
         if text.trim().is_empty() {
             Ok(json!({"status": "ok"}))
         } else {
             serde_json::from_str(&text).map_err(|e| e.to_string())
         }
+    }
+
+    pub(crate) async fn admin_get(&self, path: &str) -> Result<Value, String> {
+        self.admin_send(self.client.get(self.url(path))).await
     }
 
     pub(crate) async fn admin_post(&self, path: &str, payload: &Value) -> Result<Value, String> {
-        let r = self
-            .client
-            .post(self.url(path))
-            .json(payload)
-            .send()
+        self.admin_send(self.client.post(self.url(path)).json(payload))
             .await
-            .map_err(|e| e.to_string())?;
-        r.error_for_status_ref().map_err(|e| e.to_string())?;
-        let text = r.text().await.map_err(|e| e.to_string())?;
-        if text.trim().is_empty() {
-            Ok(json!({"status": "ok"}))
-        } else {
-            serde_json::from_str(&text).map_err(|e| e.to_string())
-        }
     }
 
     pub(crate) async fn admin_patch(&self, path: &str, payload: &Value) -> Result<Value, String> {
-        let r = self
-            .client
-            .patch(self.url(path))
-            .json(payload)
-            .send()
+        self.admin_send(self.client.patch(self.url(path)).json(payload))
             .await
-            .map_err(|e| e.to_string())?;
-        r.error_for_status_ref().map_err(|e| e.to_string())?;
-        let text = r.text().await.map_err(|e| e.to_string())?;
-        if text.trim().is_empty() {
-            Ok(json!({"status": "ok"}))
-        } else {
-            serde_json::from_str(&text).map_err(|e| e.to_string())
-        }
     }
 
     pub(crate) async fn admin_delete(&self, path: &str) -> Result<Value, String> {
-        let r = self
-            .client
-            .delete(self.url(path))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        r.error_for_status_ref().map_err(|e| e.to_string())?;
-        let text = r.text().await.map_err(|e| e.to_string())?;
-        if text.trim().is_empty() {
-            Ok(json!({"status": "ok"}))
-        } else {
-            serde_json::from_str(&text).map_err(|e| e.to_string())
-        }
+        self.admin_send(self.client.delete(self.url(path))).await
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn admin_put(&self, path: &str, payload: &Value) -> Result<Value, String> {
-        let r = self
-            .client
-            .put(self.url(path))
-            .json(payload)
-            .send()
+        self.admin_send(self.client.put(self.url(path)).json(payload))
             .await
-            .map_err(|e| e.to_string())?;
-        r.error_for_status_ref().map_err(|e| e.to_string())?;
-        let text = r.text().await.map_err(|e| e.to_string())?;
-        if text.trim().is_empty() {
-            Ok(json!({"status": "ok"}))
-        } else {
-            serde_json::from_str(&text).map_err(|e| e.to_string())
-        }
     }
 }

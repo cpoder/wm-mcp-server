@@ -229,6 +229,31 @@ Tenant configuration: `WM_SAAS_URL`, `WM_SAAS_API_KEY` / `WM_SAAS_API_KEY_FILE`,
 | `setup_user_management` | Create users, groups, ACLs, manage access control |
 | `setup_oauth` | Register OAuth clients, create scopes, configure OAuth settings |
 
+## Servers that restrict administration services
+
+Recent Integration Servers (12.1 fixes, webMethods Edge Runtime) ship a
+`restrictedServices.cnf`: about sixty administration services, such as
+`wm.server.services:serviceAdd` and `wm.server.access:userList`, answer HTTP 401
+`[ISS.0084.9018] Access to the ... service is restricted` to every direct call,
+administrators included. The tools go through `wm.server.ns:makeNode` and the
+Administrator API (`/admin/...`) instead, with the same answers, so no server
+change is needed. Three things have no other route:
+
+| Tool | Service to allow |
+|---|---|
+| `server_session_kill` | `wm.server.admin:killSession` |
+| `account_locked_list` | `wm.server.access:listLockedAccounts` |
+| `outbound_password_remove` | `pub.security.outboundPasswords:removePassword` |
+
+and `saml_issuer_add` needs `wm.server.saml:addIssuer` when the issuer is a URL,
+which the Administrator API refuses. To allow a service, add its full name to
+`restrictedServices.allow` (comma-separated) in `application.properties`, or remove
+it from `restrictedServices.cnf`, then restart the server.
+
+The same list applies to your own packages: a flow that calls one of these
+services directly is refused too. `GET /admin/service/restricted/<package>` on the
+server lists the ones a package uses.
+
 ## Prerequisites for specific features
 
 | Feature | Requirement |

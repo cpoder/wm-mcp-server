@@ -96,7 +96,7 @@ pub struct AclDefaultAccessParam {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AccountLockingUpdateParam {
     #[schemars(
-        description = "JSON string with account locking settings: lockoutEnabled, maxFailedAttempts, lockoutDuration, etc."
+        description = "JSON string with account locking settings: isEnabled, maximumLoginAttempts, timeInterval, timeIntervalUnit, blockDuration, blockDurationUnit, appliesToUsers"
     )]
     pub settings: String,
     #[schemars(description = "Target IS instance name (omit for default)")]

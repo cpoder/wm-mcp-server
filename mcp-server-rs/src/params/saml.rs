@@ -4,7 +4,7 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SamlIssuerAddParam {
     #[schemars(
-        description = "JSON string with SAML issuer settings: issuer (entity ID), certificate, etc."
+        description = "JSON string with SAML issuer settings: issuer (entity ID), truststoreAlias, certificateAlias, optional clockSkew"
     )]
     pub settings: String,
     #[schemars(description = "Target IS instance name (omit for default)")]

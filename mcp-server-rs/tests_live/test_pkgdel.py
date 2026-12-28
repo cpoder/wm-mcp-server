@@ -49,14 +49,18 @@ with Server(BIN) as s:
     print("   package_delete:", json.dumps(b)[:700])
     check("package deleted and verified", ok and b.get("status") == "deleted" and "packages" not in b
           and "deleteable" not in b, b)
-    check("lingering top-level folder reported with the explanation", ok and b.get("lingering_folders") == ["wmmcpdevtest"]
-          and "owned by no package" in b.get("note", ""), b)
+    # Older builds keep the package's top-level folder in the namespace, owned by no package; recent ones drop it.
+    lingers = isinstance(b, dict) and "lingering_folders" in b
+    if lingers:
+        check("lingering top-level folder reported with the explanation", b["lingering_folders"] == ["wmmcpdevtest"]
+              and "owned by no package" in b.get("note", ""), b)
     ok, b = s.call("package_list", {})
     check("package no longer listed", ok and PKG not in json.dumps(b), "still listed")
     ok, b = s.call("node_get", {"name": "wmmcpdevtest.pd:x"})
     check("its service is gone", ok and not b.get("node"), b)
     ok, b = s.call("node_delete", {"name": "wmmcpdevtest.pd"})
-    check("node_delete on a lingering folder explains instead of guessing", not ok and "owned by no package" in str(b), b)
+    check("node_delete on that folder explains instead of guessing", not ok
+          and ("owned by no package" if lingers else "does not exist") in str(b), b)
     ok, b = s.call("package_delete", {"package_name": "NoSuchPkgXyz"})
     check("unknown package is an error (IS answers HTTP 200, code -3)", not ok and "Unknown package" in str(b), b)
     ok, b = s.call("package_delete", {"package_name": PKG})

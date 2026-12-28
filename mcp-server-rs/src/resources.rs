@@ -258,8 +258,8 @@ The same applies to `folder_create`, `document_type_create` and `node_delete`: t
 `wm.server.ns:putNode` LOCKS the node before writing, so a node that does not
 exist yet fails with `[ISS.0081.9001] Node x:y does not exist` at
 `nsimpl.lockNode`. The `put_node` tool handles this: when the node is absent
-it first creates the shell (`serviceAdd` for a flow service, `makeNode` for a
-document type or any other `node_type`), then writes the full definition. One
+it first creates the shell (`serviceAdd` for a flow service, `makeNode` on the
+servers that restrict `serviceAdd` and for any other `node_type`), then writes the full definition. One
 `put_node` call is therefore enough; `flow_service_create` and
 `document_type_create` are only needed to reserve a name. Parent FOLDERS are
 not created for document types -- `folder_create` them first (a flow service

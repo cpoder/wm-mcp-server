@@ -100,11 +100,17 @@ impl super::ISClient {
     }
 
     pub async fn server_session_kill(&self, session_id: &str) -> Result<Value, String> {
-        self.invoke_post(
-            "wm.server.admin:killSession",
-            &json!({"sessionID": session_id}),
-        )
-        .await
+        let mut v = self
+            .invoke_post(
+                "wm.server.admin:killSession",
+                &json!({"sessionID": session_id}),
+            )
+            .await?;
+        // The service also lists every other session.
+        if let Some(o) = v.as_object_mut() {
+            o.remove("sessions");
+        }
+        Ok(v)
     }
 
     pub async fn server_ssl_cache_clear(&self) -> Result<Value, String> {
