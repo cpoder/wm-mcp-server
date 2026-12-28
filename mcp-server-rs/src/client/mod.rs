@@ -37,6 +37,7 @@ mod ports;
 mod proxy;
 mod quiesce;
 mod remote_servers;
+pub(crate) mod restricted;
 mod scheduler;
 mod security;
 mod services;
@@ -114,7 +115,9 @@ impl ISClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        let text = read_checked(r).await?;
+        let text = read_checked(r)
+            .await
+            .map_err(|e| invoke_error(service, e))?;
         if text.trim().is_empty() {
             Ok(json!({"status": "ok"}))
         } else {
@@ -139,7 +142,9 @@ impl ISClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        let text = read_checked(r).await?;
+        let text = read_checked(r)
+            .await
+            .map_err(|e| invoke_error(service, e))?;
         idata_xml::idata_xml_to_json(&text)
     }
 
@@ -155,7 +160,9 @@ impl ISClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        let text = read_checked(r).await?;
+        let text = read_checked(r)
+            .await
+            .map_err(|e| invoke_error(service, e))?;
         if text.trim().is_empty() {
             Ok(json!({"status": "ok"}))
         } else {
@@ -180,7 +187,17 @@ impl ISClient {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        read_checked(r).await
+        read_checked(r).await.map_err(|e| invoke_error(service, e))
+    }
+}
+
+/// A service the server restricts ([`restricted`]) comes with the way to
+/// allow it.
+fn invoke_error(service: &str, err: String) -> String {
+    if restricted::is_restricted(&err) {
+        format!("{err} {}", restricted::how_to_allow(service))
+    } else {
+        err
     }
 }
 
@@ -205,16 +222,26 @@ pub(crate) async fn read_checked(r: reqwest::Response) -> Result<String, String>
 /// (truncated) body otherwise. The stack dump itself is deliberately left
 /// out: it is thousands of characters of `com.wm.app.b2b.server.invoke.*`
 /// frames that never say more than the first line already does.
+///
+/// The Administrator API (`/admin/...`) explains itself in
+/// `{"status": "failure", "message": ...}`.
 pub(crate) fn describe_http_error(status: reqwest::StatusCode, body: &str) -> String {
-    if let Some(summary) = summarize_is_error(body) {
-        return format!("HTTP {status}: {summary}");
-    }
-    let snippet: String = body.trim().chars().take(2000).collect();
-    if snippet.is_empty() {
+    let said = summarize_is_error(body)
+        .or_else(|| admin_failure(body))
+        .unwrap_or_else(|| body.trim().chars().take(2000).collect());
+    if said.is_empty() {
         format!("HTTP {status}")
     } else {
-        format!("HTTP {status}: {snippet}")
+        format!("HTTP {status}: {said}")
     }
+}
+
+fn admin_failure(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body.trim()).ok()?;
+    if v.get("status")?.as_str()? != "failure" {
+        return None;
+    }
+    Some(v.get("message")?.as_str()?.trim().to_string()).filter(|m| !m.is_empty())
 }
 
 /// Parse an IS error document. Returns `{error, errorType, errorMsgId?,
@@ -325,5 +352,40 @@ mod tests {
         assert_eq!(msg, "HTTP 401 Unauthorized: <html>nope</html>");
         let msg = describe_http_error(reqwest::StatusCode::NOT_FOUND, "   ");
         assert_eq!(msg, "HTTP 404 Not Found");
+    }
+
+    #[test]
+    fn administrator_api_failures_give_their_message() {
+        let msg = describe_http_error(
+            reqwest::StatusCode::CONFLICT,
+            r#"{"status":"failure","message":"[ISS.0030.0443] User zz already exists."}"#,
+        );
+        assert_eq!(
+            msg,
+            "HTTP 409 Conflict: [ISS.0030.0443] User zz already exists."
+        );
+        // Not a failure document: shown as it is.
+        let msg = describe_http_error(reqwest::StatusCode::BAD_REQUEST, r#"{"status":"x"}"#);
+        assert_eq!(msg, r#"HTTP 400 Bad Request: {"status":"x"}"#);
+    }
+
+    #[test]
+    fn a_restricted_service_says_how_to_allow_it() {
+        let body = r#"{"$error":"[ISS.0084.9018] Access to the killSession service is restricted. To execute the service, add it to the allowed list.","$contextID":"x"}"#;
+        let msg = invoke_error(
+            "wm.server.admin:killSession",
+            describe_http_error(reqwest::StatusCode::UNAUTHORIZED, body),
+        );
+        assert!(
+            msg.starts_with("HTTP 401 Unauthorized: [ISS.0084.9018] Access to the killSession")
+        );
+        assert!(msg.contains("add wm.server.admin:killSession to the comma-separated list"));
+        assert!(restricted::is_restricted(&msg));
+        // Any other 401 stays what it is.
+        let denied = describe_http_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"$error":"[ISS.0084.9004] Access Denied"}"#,
+        );
+        assert_eq!(invoke_error("a:b", denied.clone()), denied);
     }
 }

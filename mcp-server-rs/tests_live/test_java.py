@@ -5,6 +5,7 @@ confined to the folder wmmcpdevtest.javatest of the throwaway package WmMcpDevTe
 import json
 import os
 import sys
+import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import livecfg  # noqa: E402
@@ -45,6 +46,18 @@ GREET_BODY = """IDataCursor c = pipeline.getCursor();
 String n = IDataUtil.getString(c, "name");
 IDataUtil.put(c, "greeting", "Hello, " + (n == null ? "nobody" : n));
 c.destroy();"""
+
+def bare_shell(name):
+    """A Java service as serviceAdd leaves it, without svc_subtype nor code; makeNode gives the same one
+    on the servers that restrict serviceAdd."""
+    folder, service = name.split(":")
+    try:
+        livecfg.is_call("wm.server.services/serviceAdd", {"package": PKG, "interface": folder, "service": service,
+                                                          "serviceType": "java"})
+    except urllib.error.HTTPError:
+        livecfg.is_call("wm.server.ns/makeNode", {"node_type": "service", "svc_type": "java",
+                                                  "node_nsName": name, "node_pkg": PKG})
+
 
 with Server(BIN) as s:
     def clean():
@@ -128,19 +141,18 @@ with Server(BIN) as s:
 
         # 7. siblings that break the folder: explained, then repaired by java_service_create
         #    a) serviceAdd only (no code): [ISS.0026.9106] No method ... when IS reloads the class
-        livecfg.is_call("wm.server.services/serviceAdd", {"package": PKG, "interface": F, "service": "bareShell",
-                                                          "serviceType": "java"})
+        bare_shell(BARE)
         ok, b = s.call("java_service_create", {"service": GREET, "package": PKG, "body": GREET_BODY})
+        # (a shell made by makeNode has an empty source: the server then stops on the missing svc_subtype)
         check("no-code sibling: error names it", not ok and BARE in json.dumps(b)
-              and "without code" in json.dumps(b), b)
+              and ("without code" in json.dumps(b) or "svc_subtype" in json.dumps(b)), b)
         ok, g = s.call("java_service_get", {"service": BARE})
         check("no-code sibling: get warns", ok and "svc_subtype" in str(g.get("warning", "")), g)
         ok, b = s.call("java_service_create", {"service": BARE, "package": PKG})
         check("no-code sibling: rewrite repairs it", ok and "svc_subtype was missing" in str(b.get("signature")), b)
         #    b) serviceAdd + raw putSource (the manual workaround): source without svc_subtype -> NPE "subStr"
         NOSUB = F + ":noSubtype"
-        livecfg.is_call("wm.server.services/serviceAdd", {"package": PKG, "interface": F, "service": "noSubtype",
-                                                          "serviceType": "java"})
+        bare_shell(NOSUB)
         # (send the stored class record: a partial one would wipe the folder's imports / shared code)
         stored_class = livecfg.is_call("wm.server.ns/getSource", {"service": UUID})["class"]
         try:

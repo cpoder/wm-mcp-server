@@ -462,7 +462,8 @@ pub(crate) fn describe_audit(node: &Value) -> Value {
 }
 
 /// Keys whose value differs between two stored property sets (added,
-/// removed or changed), ignoring the keys in `ignore`.
+/// removed or changed), ignoring the keys in `ignore` and `node_hints`, where
+/// recent servers note who wrote the node last and when.
 pub(crate) fn property_drift(before: &Value, after: &Value, ignore: &[&str]) -> Vec<String> {
     let empty = Map::new();
     let b = before.as_object().unwrap_or(&empty);
@@ -471,7 +472,7 @@ pub(crate) fn property_drift(before: &Value, after: &Value, ignore: &[&str]) -> 
     keys.sort();
     keys.dedup();
     keys.into_iter()
-        .filter(|k| !ignore.contains(&k.as_str()))
+        .filter(|k| *k != "node_hints" && !ignore.contains(&k.as_str()))
         .filter(|k| {
             let bv = b.get(*k).filter(|v| !v.is_null());
             let av = a.get(*k).filter(|v| !v.is_null());
@@ -956,8 +957,10 @@ mod tests {
 
     #[test]
     fn drift_lists_changed_added_and_removed_keys() {
-        let before = json!({"stateless": "yes", "caching": "no", "auditoption": "0", "a": null});
-        let after = json!({"stateless": "no", "auditoption": "1", "retry_max": "0"});
+        let before = json!({"stateless": "yes", "caching": "no", "auditoption": "0", "a": null,
+            "node_hints": {"lastModifiedDate": "2026-12-28T02:15:00Z"}});
+        let after = json!({"stateless": "no", "auditoption": "1", "retry_max": "0",
+            "node_hints": {"lastModifiedDate": "2026-12-28T02:16:00Z"}});
         let d = property_drift(&before, &after, &["auditoption"]);
         assert_eq!(d, vec!["caching", "retry_max", "stateless"]);
     }

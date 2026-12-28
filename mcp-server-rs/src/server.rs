@@ -428,7 +428,7 @@ impl WmServer {
     // ── Flow Service Management ────────────────────────────────────────
 
     #[tool(
-        description = "Create an empty flow service shell (wm.server.services:serviceAdd). Rarely needed: put_node creates the shell itself when the node does not exist yet. Useful only to reserve a name."
+        description = "Create an empty flow service shell (serviceAdd, or makeNode on the servers that restrict it). Rarely needed: put_node creates the shell itself when the node does not exist yet. Useful only to reserve a name."
     )]
     async fn flow_service_create(
         &self,
@@ -443,7 +443,7 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Create or update a namespace node (flow service, document type, etc.) via the IS putNode API.\n\nThis is THE core API for creating flow services with full logic, signatures, and flow steps.\nIt also works for updating document types with field definitions.\n\nWhat happens around the raw call (each is the fix for a silent failure seen on IS 12.1):\n1. The flow tree is validated first: a step type the flow compiler does not know (REPEAT, TRY, CATCH, IF ...) or a key it does not read (label-expressions, repeat-interval ...) is refused with the correct spelling, because IS would drop the step and its whole subtree without any error. Retry loop = {\"type\":\"RETRY\",\"count\":\"3\",\"backoff\":\"5\",\"repeat-on\":\"FAILURE\"|\"SUCCESS\"}; BRANCH on expressions = {\"type\":\"BRANCH\",\"evaluate-labels\":\"true\"} with the expression in each child's label; TRY/CATCH = adjacent SEQUENCE steps with \"form\":\"TRY\"/\"CATCH\".\n2. A node that does not exist yet is created first (flow service shell via serviceAdd, any other node_type via makeNode): with watt.server.ns.lockingMode=full, putNode locks the node before writing and a missing node fails with [ISS.0081.9001]. No separate flow_service_create / document_type_create call is needed.\n3. Unless verify=false, the node is read back and the step counts per type are compared with what was sent; the answer carries `verification` and a deficit is an error.\n4. Updating an EXISTING service keeps every stored property node_data does not restate (preserve_properties, default true): stateless, caching, retry, auditoption/auditsettings, allowedHTTPMethods, comment ... -- putNode itself resets each absent key to its default (a redeploy would switch auditing off). The answer lists them in `preserved_properties`. putNode always replaces the whole flow: a payload WITHOUT `flow` for an existing flow service is refused (it would erase the logic); send the complete node, or the dedicated tool for a property (service_audit_set). An explicit empty flow is still accepted. Runtime properties putNode ignores (stateless, caching, cache_ttl, prefetch, retry_max/retry_interval, allowedHTTPMethods, svcInvkURLAlias, check_internal_acls) are applied through serviceInfoSet and read back (`runtime_properties`).\n\nLarge payloads: node_data_file = path of a local JSON file holding the node, or an ARRAY of nodes written in order (doc types before the services that use them), stopping at the first failure -- so generated 30-80 KB definitions do not travel through the conversation. node_data may also be such an array.\nParent FOLDERS still have to exist (folder_create), node_nsName never contains the package name, and doc types referenced as RecordRef must exist before the service.\n\nThe node_data JSON must follow the IS Values serialization format.\n\nEXAMPLE - Complete flow service with signature and flow logic:\n{\n  \"node_nsName\": \"mypackage.services:greet\",\n  \"node_pkg\": \"MyPackage\",\n  \"node_type\": \"service\",\n  \"svc_type\": \"flow\",\n  \"svc_subtype\": \"default\",\n  \"svc_sigtype\": \"java 3.5\",\n  \"stateless\": \"yes\",\n  \"pipeline_option\": 1,\n  \"svc_sig\": {\n    \"sig_in\": {\n      \"node_type\": \"record\", \"field_type\": \"record\", \"field_dim\": \"0\", \"nillable\": \"true\",\n      \"rec_fields\": [\n        {\"node_type\": \"field\", \"field_name\": \"name\", \"field_type\": \"string\", \"field_dim\": \"0\", \"nillable\": \"true\"}\n      ]\n    },\n    \"sig_out\": {\n      \"node_type\": \"record\", \"field_type\": \"record\", \"field_dim\": \"0\", \"nillable\": \"true\",\n      \"rec_fields\": [\n        {\"node_type\": \"field\", \"field_name\": \"greeting\", \"field_type\": \"string\", \"field_dim\": \"0\", \"nillable\": \"true\"}\n      ]\n    }\n  },\n  \"flow\": {\n    \"type\": \"ROOT\", \"version\": \"3.0\", \"cleanup\": \"true\",\n    \"nodes\": [\n      {\n        \"type\": \"MAP\", \"mode\": \"STANDALONE\",\n        \"nodes\": [\n          {\"type\": \"MAPSET\", \"field\": \"/name;1;0\", \"overwrite\": \"false\",\n           \"d_enc\": \"XMLValues\", \"mapseti18n\": \"true\",\n           \"data\": \"<Values version=\\\"2.0\\\"><value name=\\\"xml\\\">World</value></Values>\"}\n        ]\n      },\n      {\n        \"type\": \"INVOKE\", \"service\": \"pub.string:concat\",\n        \"validate-in\": \"$none\", \"validate-out\": \"$none\",\n        \"nodes\": [\n          {\"type\": \"MAP\", \"mode\": \"INPUT\", \"nodes\": [\n            {\"type\": \"MAPSET\", \"field\": \"/inString1;1;0\", \"overwrite\": \"true\",\n             \"d_enc\": \"XMLValues\", \"mapseti18n\": \"true\",\n             \"data\": \"<Values version=\\\"2.0\\\"><value name=\\\"xml\\\">Hello, </value></Values>\"},\n            {\"type\": \"MAPCOPY\", \"from\": \"/name;1;0\", \"to\": \"/inString2;1;0\"}\n          ]},\n          {\"type\": \"MAP\", \"mode\": \"OUTPUT\", \"nodes\": [\n            {\"type\": \"MAPCOPY\", \"from\": \"/value;1;0\", \"to\": \"/greeting;1;0\"}\n          ]}\n        ]\n      }\n    ]\n  }\n}"
+        description = "Create or update a namespace node (flow service, document type, etc.) via the IS putNode API.\n\nThis is THE core API for creating flow services with full logic, signatures, and flow steps.\nIt also works for updating document types with field definitions.\n\nWhat happens around the raw call (each is the fix for a silent failure seen on IS 12.1):\n1. The flow tree is validated first: a step type the flow compiler does not know (REPEAT, TRY, CATCH, IF ...) or a key it does not read (label-expressions, repeat-interval ...) is refused with the correct spelling, because IS would drop the step and its whole subtree without any error. Retry loop = {\"type\":\"RETRY\",\"count\":\"3\",\"backoff\":\"5\",\"repeat-on\":\"FAILURE\"|\"SUCCESS\"}; BRANCH on expressions = {\"type\":\"BRANCH\",\"evaluate-labels\":\"true\"} with the expression in each child's label; TRY/CATCH = adjacent SEQUENCE steps with \"form\":\"TRY\"/\"CATCH\".\n2. A node that does not exist yet is created first (flow service shell via serviceAdd, or makeNode on the servers that restrict it; any other node_type via makeNode): with watt.server.ns.lockingMode=full, putNode locks the node before writing and a missing node fails with [ISS.0081.9001]. No separate flow_service_create / document_type_create call is needed.\n3. Unless verify=false, the node is read back and the step counts per type are compared with what was sent; the answer carries `verification` and a deficit is an error.\n4. Updating an EXISTING service keeps every stored property node_data does not restate (preserve_properties, default true): stateless, caching, retry, auditoption/auditsettings, allowedHTTPMethods, comment ... -- putNode itself resets each absent key to its default (a redeploy would switch auditing off). The answer lists them in `preserved_properties`. putNode always replaces the whole flow: a payload WITHOUT `flow` for an existing flow service is refused (it would erase the logic); send the complete node, or the dedicated tool for a property (service_audit_set). An explicit empty flow is still accepted. Runtime properties putNode ignores (stateless, caching, cache_ttl, prefetch, retry_max/retry_interval, allowedHTTPMethods, svcInvkURLAlias, check_internal_acls) are applied through serviceInfoSet and read back (`runtime_properties`).\n\nLarge payloads: node_data_file = path of a local JSON file holding the node, or an ARRAY of nodes written in order (doc types before the services that use them), stopping at the first failure -- so generated 30-80 KB definitions do not travel through the conversation. node_data may also be such an array.\nParent FOLDERS still have to exist (folder_create), node_nsName never contains the package name, and doc types referenced as RecordRef must exist before the service.\n\nThe node_data JSON must follow the IS Values serialization format.\n\nEXAMPLE - Complete flow service with signature and flow logic:\n{\n  \"node_nsName\": \"mypackage.services:greet\",\n  \"node_pkg\": \"MyPackage\",\n  \"node_type\": \"service\",\n  \"svc_type\": \"flow\",\n  \"svc_subtype\": \"default\",\n  \"svc_sigtype\": \"java 3.5\",\n  \"stateless\": \"yes\",\n  \"pipeline_option\": 1,\n  \"svc_sig\": {\n    \"sig_in\": {\n      \"node_type\": \"record\", \"field_type\": \"record\", \"field_dim\": \"0\", \"nillable\": \"true\",\n      \"rec_fields\": [\n        {\"node_type\": \"field\", \"field_name\": \"name\", \"field_type\": \"string\", \"field_dim\": \"0\", \"nillable\": \"true\"}\n      ]\n    },\n    \"sig_out\": {\n      \"node_type\": \"record\", \"field_type\": \"record\", \"field_dim\": \"0\", \"nillable\": \"true\",\n      \"rec_fields\": [\n        {\"node_type\": \"field\", \"field_name\": \"greeting\", \"field_type\": \"string\", \"field_dim\": \"0\", \"nillable\": \"true\"}\n      ]\n    }\n  },\n  \"flow\": {\n    \"type\": \"ROOT\", \"version\": \"3.0\", \"cleanup\": \"true\",\n    \"nodes\": [\n      {\n        \"type\": \"MAP\", \"mode\": \"STANDALONE\",\n        \"nodes\": [\n          {\"type\": \"MAPSET\", \"field\": \"/name;1;0\", \"overwrite\": \"false\",\n           \"d_enc\": \"XMLValues\", \"mapseti18n\": \"true\",\n           \"data\": \"<Values version=\\\"2.0\\\"><value name=\\\"xml\\\">World</value></Values>\"}\n        ]\n      },\n      {\n        \"type\": \"INVOKE\", \"service\": \"pub.string:concat\",\n        \"validate-in\": \"$none\", \"validate-out\": \"$none\",\n        \"nodes\": [\n          {\"type\": \"MAP\", \"mode\": \"INPUT\", \"nodes\": [\n            {\"type\": \"MAPSET\", \"field\": \"/inString1;1;0\", \"overwrite\": \"true\",\n             \"d_enc\": \"XMLValues\", \"mapseti18n\": \"true\",\n             \"data\": \"<Values version=\\\"2.0\\\"><value name=\\\"xml\\\">Hello, </value></Values>\"},\n            {\"type\": \"MAPCOPY\", \"from\": \"/name;1;0\", \"to\": \"/inString2;1;0\"}\n          ]},\n          {\"type\": \"MAP\", \"mode\": \"OUTPUT\", \"nodes\": [\n            {\"type\": \"MAPCOPY\", \"from\": \"/value;1;0\", \"to\": \"/greeting;1;0\"}\n          ]}\n        ]\n      }\n    ]\n  }\n}"
     )]
     async fn put_node(
         &self,
@@ -2086,7 +2086,7 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Update group membership (replaces current members with the provided list)."
+        description = "Update group membership (replaces current members with the provided list: read group_list first to add or remove someone)."
     )]
     async fn group_change(
         &self,
@@ -2116,7 +2116,7 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Create a new ACL.\n\nRequired settings: aclName, allowList (array of group names), denyList (array of group names)."
+        description = "Create a new ACL.\n\nRequired settings: aclName, allowList (array of group names), denyList (array of group names). The groups must exist."
     )]
     async fn acl_add(
         &self,
@@ -2626,7 +2626,7 @@ impl WmServer {
         }
     }
 
-    #[tool(description = "List all registered OAuth clients.")]
+    #[tool(description = "List all registered OAuth clients, without their secrets.")]
     async fn oauth_client_list(
         &self,
         Parameters(p): Parameters<InstanceOnlyParam>,
@@ -4088,7 +4088,7 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Add a trusted JWT issuer.\n\nRequired settings: issuerName, jwksUri or certificate info."
+        description = "Add a trusted JWT issuer.\n\nSettings: issuer (the `iss` value of the tokens, required), alias (short name, required by recent servers), jwksUrl (where the public keys are), description."
     )]
     async fn jwt_issuer_add(
         &self,
@@ -4141,7 +4141,9 @@ impl WmServer {
         }
     }
 
-    #[tool(description = "Update JWT global settings.")]
+    #[tool(
+        description = "Update JWT global settings: audience, maxGlobalSkew (seconds), jwtPublicKeysSyncInterval (minutes). Send the three: the ones left out are reset."
+    )]
     async fn jwt_settings_update(
         &self,
         Parameters(p): Parameters<JwtSettingsUpdateParam>,
@@ -4949,7 +4951,9 @@ impl WmServer {
         }
     }
 
-    #[tool(description = "Add a SAML issuer.\n\nSettings: issuer (entity ID), certificate, etc.")]
+    #[tool(
+        description = "Add a SAML issuer.\n\nRequired settings: issuer (entity ID), truststoreAlias and certificateAlias (an existing truststore and a certificate in it). Optional: clockSkew. Servers that restrict wm.server.saml:addIssuer over HTTP refuse an issuer that is a URL; the error then says how to allow it."
+    )]
     async fn saml_issuer_add(
         &self,
         Parameters(p): Parameters<SamlIssuerAddParam>,
@@ -4994,7 +4998,7 @@ impl WmServer {
     }
 
     #[tool(
-        description = "Add an LDAP server configuration.\n\nSettings: serverName, host, port, baseDN, bindDN, bindPassword, useTLS."
+        description = "Add an LDAP server configuration.\n\nSettings, with the names the server reads: url (ldap://host:port or ldaps://host:port, required), prin (bind DN), cred (bind password), timeout, poolmin, poolmax, then either useaf=true with dnprefix and dnsuffix, or useaf=false with uidprop and userrootdn; useremail, group, mattr, gidprop, grouprootdn."
     )]
     async fn ldap_server_add(
         &self,
@@ -5011,7 +5015,9 @@ impl WmServer {
         }
     }
 
-    #[tool(description = "Edit an LDAP server configuration.")]
+    #[tool(
+        description = "Edit an LDAP server configuration.\n\nSettings: index (position in ConfiguredServers of ldap_settings_get, from 0), url, and the settings of ldap_server_add to change. The others are kept, except useremail: give it again or it is emptied."
+    )]
     async fn ldap_server_edit(
         &self,
         Parameters(p): Parameters<LdapServerSettingsParam>,
@@ -5027,7 +5033,9 @@ impl WmServer {
         }
     }
 
-    #[tool(description = "Delete an LDAP server configuration.")]
+    #[tool(
+        description = "Delete an LDAP server configuration, given by its url or its position (see ldap_settings_get)."
+    )]
     async fn ldap_server_delete(
         &self,
         Parameters(p): Parameters<LdapServerNameParam>,
@@ -5117,7 +5125,9 @@ impl WmServer {
     // Outbound Passwords (Tier 2)
     // ═══════════════════════════════════════════════════════════════
 
-    #[tool(description = "Store an outbound password by handle.")]
+    #[tool(
+        description = "How to store an outbound password. No HTTP call can do it (the server wants a WmSecureString object, not text): this tool stores nothing and answers with the flow service to create instead."
+    )]
     async fn outbound_password_store(
         &self,
         Parameters(p): Parameters<OutboundPasswordStoreParam>,
@@ -5226,7 +5236,9 @@ impl WmServer {
     // Account Locking Extended (Tier 2)
     // ═══════════════════════════════════════════════════════════════
 
-    #[tool(description = "Update account locking settings (lockout threshold, duration, etc).")]
+    #[tool(
+        description = "Update account locking settings. Same names as account_locking_get: isEnabled, maximumLoginAttempts, timeInterval, timeIntervalUnit, blockDuration, blockDurationUnit (Minutes, Hours, Days), appliesToUsers (allUsers or allUsersExceptPredefinedUsers)."
+    )]
     async fn account_locking_update(
         &self,
         Parameters(p): Parameters<AccountLockingUpdateParam>,
@@ -5254,7 +5266,9 @@ impl WmServer {
         }
     }
 
-    #[tool(description = "List currently locked user accounts.")]
+    #[tool(
+        description = "List currently locked user accounts. Recent servers restrict this service over HTTP: the error then says how to allow it."
+    )]
     async fn account_locked_list(
         &self,
         Parameters(p): Parameters<InstanceOnlyParam>,
@@ -5318,7 +5332,9 @@ impl WmServer {
         }
     }
 
-    #[tool(description = "Kill a server session.")]
+    #[tool(
+        description = "Kill a server session. Recent servers restrict this service over HTTP: the error then says how to allow it."
+    )]
     async fn server_session_kill(
         &self,
         Parameters(p): Parameters<SessionIdParam>,

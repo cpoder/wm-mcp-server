@@ -28,7 +28,8 @@ sers-t'en de modèle.
 - Le vrai outil est **`put_node`** (API IS `putNode`) : il crée/met à jour le
   service complet (signature `sig_in`/`sig_out` + arbre `flow`). Un seul
   `put_node` suffit : **l'outil crée lui-même la coquille** quand le nœud
-  n'existe pas (`serviceAdd` pour un flow, `makeNode` pour un doc type), parce
+  n'existe pas (`serviceAdd` pour un flow, `makeNode` pour un doc type et sur les
+  serveurs qui restreignent `serviceAdd`), parce
   que sur IS 12.1 (`watt.server.ns.lockingMode=full`) `putNode` verrouille le
   nœud avant d'écrire et échoue sinon avec `[ISS.0081.9001] Node ... does not
   exist` à `nsimpl.lockNode`. Les **dossiers** parents, eux, doivent exister.
